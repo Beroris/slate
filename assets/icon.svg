@@ -1,4 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">S</text>
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="slate-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f2f36"/><stop offset="1" stop-color="#19191d"/></linearGradient>
+    <linearGradient id="slate-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".16"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="slate-mk" gradientUnits="userSpaceOnUse" x1="0" y1="230" x2="0" y2="800"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#14b8a6"/></linearGradient>
+  </defs>
+  <rect x="72" y="72" width="880" height="880" rx="220" fill="url(#slate-bg)"/>
+  <rect x="74" y="74" width="876" height="876" rx="218" stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
+  <rect x="74" y="74" width="876" height="876" rx="218" stroke="url(#slate-hi)" stroke-width="4"/>
+  <g transform="translate(512 512) scale(1.1) translate(-512 -512)">
+    <path d="M292 356L716 356" stroke="url(#slate-mk)" stroke-width="88" stroke-linecap="round"/>
+    <path d="M292 496L610 496" stroke="url(#slate-mk)" stroke-width="88" stroke-linecap="round"/>
+    <path d="M292 636L430 636" stroke="url(#slate-mk)" stroke-width="88" stroke-linecap="round"/>
+    <path d="M566 590L566 682" stroke="#f4f4f5" stroke-width="84" stroke-linecap="round"/>
+  </g>
 </svg>

@@ -1,0 +1,10 @@
+[package]
+name = "slate-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Slate's notes library: SQLite with full-text search."
+
+[dependencies]
+slate-core.workspace = true
+rusqlite.workspace = true

@@ -1,0 +1,117 @@
+//! Small helpers shared by the windows.
+
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn scale(value: i32, dpi: u32) -> i32 {
+    (value * dpi as i32 + 48) / 96
+}
+
+pub fn key_held(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(key.0 as i32) < 0 }
+}
+
+pub fn loword(value: isize) -> i32 {
+    (value & 0xFFFF) as i16 as i32
+}
+
+pub fn hiword(value: isize) -> i32 {
+    ((value >> 16) & 0xFFFF) as i16 as i32
+}
+
+/// A window handle that can go to another thread, to post to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendHwnd(pub isize);
+
+unsafe impl Send for SendHwnd {}
+
+impl SendHwnd {
+    pub fn new(hwnd: HWND) -> SendHwnd {
+        SendHwnd(hwnd.0 as isize)
+    }
+
+    pub fn hwnd(self) -> HWND {
+        HWND(self.0 as *mut _)
+    }
+
+    pub fn post(self, message: u32, wparam: usize, lparam: isize) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd()), message, WPARAM(wparam), LPARAM(lparam));
+        }
+    }
+}
+
+/// Whether this copy runs portable: its file name says so, and it keeps everything beside itself.
+pub fn is_portable() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|name| name.contains("portable"))
+}
+
+/// Where settings, notes and backups live: `%APPDATA%\Slate`, or `Slate settings` beside a
+/// portable copy. `SLATE_DATA_DIR` overrides both, for tests.
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SLATE_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    if is_portable() {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
+            return dir.join("Slate settings");
+        }
+    }
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData\\Roaming")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Slate")
+}
+
+/// Orbit's notes database, if Orbit has one on this PC. `SLATE_ORBIT_DB` points elsewhere, for tests.
+pub fn orbit_database() -> Option<PathBuf> {
+    let path = match std::env::var_os("SLATE_ORBIT_DB") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?.join("Orbit").join("orbit.db"),
+    };
+    path.is_file().then_some(path)
+}
+
+/// Writes through a temporary file and renames it over the old one, so a crash leaves the old
+/// content or the new, never half of it.
+pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)
+}
+
+pub fn file_name(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+}
+
+/// With `SLATE_TRACE` set, writes timings to `trace.log` in the data folder, for measuring.
+pub fn trace(line: &str) {
+    if std::env::var_os("SLATE_TRACE").is_none() {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("trace.log")) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Microseconds since the process started, from Windows' record of when it did.
+pub fn since_process_start() -> Option<f64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut created, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exit, &mut kernel, &mut user).ok()? };
+    let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime() };
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    Some(ticks(now).saturating_sub(ticks(created)) as f64 / 10.0)
+}

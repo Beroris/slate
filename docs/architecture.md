@@ -1,0 +1,180 @@
+# How Slate is built
+
+Slate is a notes app and a plain-text editor in one window. It's Win32, GDI and the RichEdit control
+that ships with Windows, in one Rust process with no runtime beside it. This page is for whoever
+works on it next.
+
+## Where it came from
+
+Slate grew out of Orbit's Notes (`orbit/platforms/windows/src/note.rs` and `orbit-data`). The parts
+that worked well came over:
+
+- **Formatting as you type.** Typing `**bold**`, `# `, `- `, `1. ` or `- [ ] ` turns the marks into
+  formatting, with no Markdown showing, and the note is written back as Markdown. Each paragraph's
+  kind (heading, quote or code) is kept as its RichEdit paragraph style, and bold, italic and the
+  others are real formatting. Only lines that changed are restyled, with undo suspended so styling
+  never becomes an undo step.
+- **Vim keys**, which work on a copy of the text and hand back requests (undo, save, scroll).
+- **The Markdown helpers**: list continuation, task toggling and link detection.
+- **The SQLite notes store**, with FTS5, WAL and a migration that backs the database up before
+  upgrading it.
+
+Orbit itself wasn't changed. Slate copied `markdown.rs`, `rich_text.rs` and `vim_text.rs` into
+`slate-core`, and has its own database, settings and window. Orbit's notes can be copied in
+once, read-only (see "Importing from Orbit").
+
+## Layout
+
+```
+crates/slate-core    No Windows calls: Markdown, rich text, Vim, syntax colours, text files, settings
+crates/slate-data    The notes library (SQLite)
+platforms/windows    The app: windows, painting, files, the message loop
+```
+
+macOS and Linux would add a `platforms/<os>` beside Windows. The two crates and their tests stay as
+they are. The Windows layer is the only part that knows about RichEdit or GDI.
+
+### slate-core
+
+| Module | What it does |
+| --- | --- |
+| `markdown` | Colours raw Markdown (for `.md` files and notes with formatting off), plus list, task and link editing helpers. Its `Tone`s also name the code colours. |
+| `rich_text` | The formatted note model: lines with a block kind and styled spans, to and from Markdown, plus what typing a mark or Enter should do. |
+| `vim_text` | Vim's modes, motions, operators, registers, counts, `.` and macros, on a plain buffer. |
+| `syntax` | A small hand-written scanner per language family (C-like, Python, shell, SQL, JSON, YAML, INI and TOML, XML and HTML, CSS, CSV, logs). It has no regex or grammar files, and lines over 4,000 characters stay plain. |
+| `text_file` | Reads bytes as text and writes it back: BOM sniffing, UTF-16 without a BOM, valid UTF-8, then Windows-1252. It remembers the encoding and line endings, flags mixed endings, binary-looking content and lossy reads, and refuses to write a character the encoding can't hold. |
+| `settings` | One JSON file. Anything missing or broken falls back to its default. It also holds the session (open tabs, with hot-exit backups). |
+
+### slate-data
+
+One database, `slate.db`:
+
+- `notes`: body (Markdown), title, preview, created and updated times, pinned, folder, trashed time,
+  and source (for imports).
+- `folders`.
+- `notes_fts`: kept up to date by triggers.
+
+Search is FTS5, ranked by bm25. Lists without a search put pinned notes first, then sort by last
+changed, created or title. Trashed notes are removed after 30 days. A save is one `UPDATE` that does
+nothing when the body hasn't changed.
+
+### The Windows app
+
+| File | What it does |
+| --- | --- |
+| `main.rs` | Single instance: a named mutex, with `WM_COPYDATA` passing files to the running copy. `--quit` asks the running copy to save and close (for the installer). It also runs the message loop. |
+| `app.rs` | The main window. It paints the sidebar, tab strip, find bar and empty state with GDI into one buffer. Its child windows are only the text fields and the documents. It handles menus, shortcuts, the session, hot exit and changes on disk. |
+| `doc.rs` | One tab: a child window holding a RichEdit, a line-number gutter and a status bar. It's either a note or a file. |
+| `saver.rs` | Saves notes on their own thread, with their own SQLite connection, so typing never waits on the disk. Several queued saves of one note collapse to the newest. |
+| `update.rs` | New versions from GitHub releases: a daily look, a checked download, and Setup's update mode or a swapped portable exe (see "Updating"). |
+| `startup.rs` | "Start Slate when I sign in": the Run-key value the installer's option writes too. |
+| `files.rs` | Safe writes (a temp file beside the target, then `ReplaceFileW`), the open and save dialogs, and dropped files. |
+| `gfx.rs`, `theme.rs` | Fonts (Geist built in, privately loaded), colours, and double-buffered painting. |
+
+## Decisions
+
+**Notes and files stay apart.** A note lives in the database and saves itself 400 ms after typing
+stops. A file lives on disk and is written only on Ctrl+S. Nothing turns one into the other.
+"Save as" on a note exports a copy to a `.md` file, and the note stays a note.
+
+**One RichEdit per tab.** Each tab keeps its own undo history, caret and scroll position, and
+closing a tab gives its memory back. Hidden tabs cost only their text.
+
+**RichEdit, not a custom editor.** RichEdit brings IME, accessibility, bidirectional text,
+spell-check underlines and decent large-file handling, and it's already in Windows. TOM
+(`ITextDocument`) does the styling and paragraph work.
+
+**Colouring big files lazily.** Lines are coloured where they're on screen (plus a margin) at once,
+and the rest in the background, at most 6 ms at a time so typing and scrolling never wait long. After an edit, only lines whose text changed are
+recoloured. Past 256 KB, recolouring waits for a 150 ms pause in typing. Past 4 MB, files aren't
+coloured at all.
+
+**Never asking on close.** Closing the window or signing out saves every note and backs up every
+unsaved file to `backups\`, then reopens them next time with the changes still unsaved. A backup is
+also written every 15 seconds while there are unsaved changes, so a crash loses little. Only closing
+a single tab with unsaved changes asks.
+
+**Changes on disk.** When Slate is switched back to, or a tab is chosen, the file's modified time and
+size are checked. A tab with no unsaved changes reloads quietly. One with changes asks, defaulting
+to keeping yours. A file that's been deleted stays open, marked unsaved.
+
+**Saving keeps what was there.** Saving keeps the file's encoding, BOM and line endings, which can be
+changed from the status bar. If Windows-1252 can't hold a character, Slate offers UTF-8 instead.
+Files that look binary ask before opening.
+
+**Smooth scrolling at the monitor's rate.** A turn of the wheel sets where the view is headed, and
+it glides there, easing out. Frames come from a thread that waits on `DwmFlush`, which returns once
+per refresh (300 times a second on a 300 Hz screen), and posts one frame at a time to the document.
+Windows' timers can't do this: they tick at most 64 times a second. Each frame moves by the time
+that really passed, so the speed is the same at any refresh rate. A frame costs about 2 ms: the
+line numbers are placed with two questions to RichEdit, not one per line, and paint buffers only
+cover the area being painted. While a glide runs, background colouring and RichEdit's own
+background layout (up to 0.1 s a tick in a big file) wait. It follows Windows' Animation effects
+setting.
+
+**Native menus, not a settings window.** Every setting lives in the "⋯" menu, which follows the dark
+theme through uxtheme's `SetPreferredAppMode`. The encoding, line-ending, language and indentation
+items in the status bar each open a small menu.
+
+## Data
+
+- `%APPDATA%\Slate\`: `settings.json`, `slate.db`, and `backups\`.
+- A copy whose file name contains "portable" keeps all of that in `Slate settings\` beside itself.
+- `SLATE_DATA_DIR` overrides the folder, and `SLATE_TRACE=1` writes timings to `trace.log` in it.
+
+## Importing from Orbit
+
+On first run, if `%LOCALAPPDATA%\Orbit\orbit.db` exists, Slate offers once to copy Orbit's notes into
+a folder named Orbit. Orbit's database is opened read-only and never written. Each copied note
+remembers its Orbit id, so importing again (from the menu) skips notes already brought over. The
+two apps don't sync.
+
+## Measured
+
+These are release builds on the development PC (Windows 11), measured with `SLATE_TRACE` and the
+process's working set about 1.5–6 s after launch.
+
+| What | Result |
+| --- | --- |
+| Start to ready, nothing open | 78 ms (window shown about 60 ms into setup) |
+| Memory, nothing open or a few small tabs | 20–24 MB working set, about 4 MB private |
+| Open a 20 KB Rust file | 34 ms |
+| Open a 2 MB Rust file (coloured lazily) | 185 ms, 48 MB working set |
+| Open a 20 MB log (not coloured) | 1.1 s, 75 MB working set |
+| `slate.exe`, release | 3.0 MB (SQLite and Geist included) |
+
+Not measured yet: typing latency in very large files, files over 100 MB, and long sessions.
+
+## Known gaps
+
+- Raw strings spanning several lines (Rust `r#"…"#`, for example) are coloured as code inside.
+- Find is plain text (no regular expressions) and searches the current tab only.
+
+## Installing
+
+`installer/slate.iss` (Inno Setup, built by `scripts/package-windows.ps1`) follows Prism's: per
+user, into `%LOCALAPPDATA%\Programs\Slate`, closing Slate with `--quit` first and waiting on the
+`Local\Slate.Running` mutex every copy holds. It registers a `Slate.File` type and adds it to each
+text extension's `OpenWithProgids`, to `Applications\slate.exe\SupportedTypes`, and to
+`Software\Slate\Capabilities` (Default apps). It never writes a type's default, which Windows
+reserves for the user. Uninstalling removes only Slate's own values, and asks before deleting
+notes and settings, defaulting to keeping them. The extension list lives in the script's `[Code]`.
+"Start Slate when I sign in" is off unless ticked; it writes `"…\slate.exe" --minimized` to the
+Run key, the same value the ⋯ menu's switch writes, so the two agree.
+
+## Updating
+
+It follows Prism's updater. About 10 seconds after starting, and then once a day (the ⋯ menu turns
+it off), Slate asks GitHub's API for the latest release of `Beroris/slate`, and nothing else. A
+newer one downloads in the background, only from github.com, and is checked against the size and
+SHA-256 GitHub lists. Then an "Update" button appears beside the ⋯ menu:
+
+- The installed copy runs the new Setup with `/VERYSILENT /UPDATE` and closes. Setup's update mode
+  keeps every choice as it was, and starts Slate again with `--updated`.
+- The portable copy renames itself to `….old`, moves the new exe in under the same name, starts it
+  with `--after-update <pid>` (which waits for the old one to go and deletes it), and closes.
+- A build from source only links to the release page.
+
+Closing is the usual close, so notes are saved and unsaved files backed up, and the new version
+opens with every tab as it was. A test build can set `SLATE_TEST_VERSION` and `SLATE_TEST_FEED`
+(a local copy of GitHub's answer) to try the whole path without publishing.
