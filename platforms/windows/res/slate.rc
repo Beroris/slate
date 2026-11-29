@@ -1,10 +1,14 @@
 #include <winver.h>
 1 ICON "slate.ico"
+// The icons text files that open with Slate get in File Explorer: light and dark pages.
+2 ICON "file.ico"
+3 ICON "file-dark.ico"
 1 24 "slate.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+// The version comes from Cargo.toml, through build.rs.
+FILEVERSION SLATE_VERSION_NUMBERS
+PRODUCTVERSION SLATE_VERSION_NUMBERS
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -15,8 +19,8 @@ BEGIN
       VALUE "FileDescription", "Slate"
       VALUE "CompanyName", "Beroris"
       VALUE "ProductName", "Slate"
-      VALUE "FileVersion", "0.1.0"
-      VALUE "ProductVersion", "0.1.0"
+      VALUE "FileVersion", SLATE_VERSION
+      VALUE "ProductVersion", SLATE_VERSION
       VALUE "OriginalFilename", "slate.exe"
     END
   END

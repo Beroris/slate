@@ -9,7 +9,7 @@ use crate::gfx::{self, Rgb};
 use crate::saver::{Saver, WM_NOTES_CHANGED};
 use crate::theme::Theme;
 use crate::util::{self, SendHwnd, key_held, scale, wide};
-use crate::{startup, update};
+use crate::{file_icon, startup, update};
 use slate_core::settings::{NoteSort, Session, SessionTab, Settings, ThemeChoice, WindowPlace};
 use slate_core::syntax::Language;
 use slate_core::text_file::{self, Encoding, LineEnding};
@@ -30,6 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, w};
+
+mod page;
 
 pub const CLASS: PCWSTR = w!("SlateMain");
 /// Sent by `slate --quit`: save everything and close, without asking anything.
@@ -92,10 +94,14 @@ enum Button {
 
 struct Fonts {
     ui: HFONT,
+    /// Geist Medium, for the settings' titles.
+    medium: HFONT,
     strong: HFONT,
     small: HFONT,
     section: HFONT,
     title: HFONT,
+    /// The settings page's title.
+    heading: HFONT,
 }
 
 impl Fonts {
@@ -103,15 +109,17 @@ impl Fonts {
         let face = gfx::ui_face();
         Fonts {
             ui: gfx::create_font(face, scale(13, dpi), 400),
+            medium: gfx::create_font(face, scale(13, dpi), 500),
             strong: gfx::create_font(face, scale(13, dpi), 600),
             small: gfx::create_font(face, scale(12, dpi), 400),
             section: gfx::create_font(face, scale(11, dpi), 600),
             title: gfx::create_font(face, scale(15, dpi), 600),
+            heading: gfx::create_font(face, scale(22, dpi), 600),
         }
     }
 
     fn free(&self) {
-        for font in [self.ui, self.strong, self.small, self.section, self.title] {
+        for font in [self.ui, self.medium, self.strong, self.small, self.section, self.title, self.heading] {
             unsafe {
                 let _ = DeleteObject(font.into());
             }
@@ -162,6 +170,8 @@ struct App {
     peek: bool,
     resizing: bool,
     untitled: u32,
+    /// The settings page, while it's open in place of everything else.
+    page: Option<page::Page>,
 }
 
 fn app() -> Option<&'static mut App> {
@@ -185,7 +195,7 @@ impl App {
     /// Whether the notes sidebar shows: it has its own switch beside notes and beside files, and
     /// Ctrl+P shows it for a moment over a file.
     fn sidebar_on(&self) -> bool {
-        !self.focus_mode && (self.peek || if self.file_in_front() { self.settings.sidebar_with_files } else { self.settings.sidebar_visible })
+        !self.focus_mode && self.page.is_none() && (self.peek || if self.file_in_front() { self.settings.sidebar_with_files } else { self.settings.sidebar_visible })
     }
 
     fn sidebar_width(&self) -> i32 {
@@ -453,6 +463,11 @@ fn paint(state: &mut App) {
     let client = buffered.rect;
     let theme = state.theme;
     state.buttons.clear();
+    if state.page.is_some() {
+        page::paint(state, dc, client);
+        drop(buffered);
+        return;
+    }
     let sidebar = state.sidebar_width();
     unsafe {
         if sidebar > 0 {
@@ -539,9 +554,9 @@ unsafe fn paint_sidebar(state: &mut App, dc: HDC, rect: RECT) {
                     let Some(note) = state.notes.get(*index) else { continue };
                     let chosen = active_note == Some(note.id);
                     let keyed = state.cursor == Some(*index);
+                    let row_fill = if chosen { theme.selection.mix(theme.accent, 0.12) } else if hovered || keyed { theme.selection } else { theme.sidebar };
                     if chosen || hovered || keyed {
-                        let fill = if chosen { theme.selection.mix(theme.accent, 0.12) } else { theme.selection };
-                        gfx::round_rect(dc, &RECT { top: area.top + px(1), bottom: area.bottom - px(1), ..area }, px(8), fill);
+                        gfx::round_rect(dc, &RECT { top: area.top + px(1), bottom: area.bottom - px(1), ..area }, px(8), row_fill);
                     }
                     if keyed && !chosen {
                         frame(dc, &RECT { top: area.top + px(1), bottom: area.bottom - px(1), ..area }, px(8), theme.accent);
@@ -554,8 +569,8 @@ unsafe fn paint_sidebar(state: &mut App, dc: HDC, rect: RECT) {
                     gfx::text(dc, &date, &first, theme.tertiary, DT_RIGHT);
                     let mut title_rect = RECT { right: inner.right - date_width - px(8), ..first };
                     if note.pinned {
-                        let dot = RECT { left: inner.left, top: first.top + px(7), right: inner.left + px(6), bottom: first.top + px(13) };
-                        gfx::round_rect(dc, &dot, px(6), theme.accent);
+                        let size = px(6) as f32;
+                        gfx::dot(dc, inner.left as f32 + size / 2.0, (first.top + px(7)) as f32 + size / 2.0, size, theme.accent, row_fill);
                         title_rect.left += px(12);
                     }
                     SelectObject(dc, state.fonts.strong.into());
@@ -661,14 +676,14 @@ fn layout_tabs(state: &mut App, dc: HDC, strip: &RECT) {
         .collect();
     let total: i32 = widths.iter().sum();
     let shrink = if total > room && total > 0 { room as f32 / total as f32 } else { 1.0 };
-    let mut x = strip.left;
+    let mut x = strip.left + px(6);
     state.tab_hits = widths
         .iter()
         .map(|&width| {
-            let width = ((width as f32 * shrink) as i32).max(px(44));
+            let width = ((width as f32 * shrink) as i32).max(px(44)) - px(2);
             let area = RECT { left: x, top: strip.top, right: x + width, bottom: strip.bottom };
-            let close = RECT { left: area.right - px(28), top: area.top + px(8), right: area.right - px(6), bottom: area.bottom - px(8) };
-            x += width;
+            let close = RECT { left: area.right - px(28), top: area.top + px(9), right: area.right - px(8), bottom: area.bottom - px(9) };
+            x += width + px(2);
             (area, close)
         })
         .collect();
@@ -687,35 +702,43 @@ unsafe fn paint_tabs(state: &mut App, dc: HDC, strip: RECT) {
             let (area, close) = state.tab_hits[index];
             let chosen = state.active == Some(index);
             let hovered = state.hover_tab == Some(index);
-            if chosen {
-                gfx::fill(dc, &area, theme.background);
-                gfx::fill(dc, &RECT { bottom: area.top + px(2), ..area }, theme.accent);
+            // Each tab is a soft rounded pill floating in the strip: the chosen one lifted a
+            // shade, a hovered one hinted at, the rest left plain.
+            let pill = RECT { top: area.top + px(5), bottom: area.bottom - px(5), ..area };
+            let base = if chosen {
+                let fill = if theme.dark { theme.selection } else { theme.background };
+                if !theme.dark {
+                    gfx::round_rect(dc, &pill, px(10), theme.divider);
+                    gfx::round_rect(dc, &RECT { left: pill.left + 1, top: pill.top + 1, right: pill.right - 1, bottom: pill.bottom - 1 }, px(9), fill);
+                } else {
+                    gfx::round_rect(dc, &pill, px(10), fill);
+                }
+                fill
             } else if hovered {
-                gfx::fill(dc, &RECT { bottom: area.bottom - px(1).max(1), ..area }, theme.selection);
-            }
-            if !chosen && state.active != Some(index + 1) {
-                gfx::fill(dc, &RECT { left: area.right - px(1).max(1), top: area.top + px(10), bottom: area.bottom - px(10), ..area }, theme.divider);
-            }
+                let fill = theme.chrome.mix(theme.selection, if theme.dark { 0.6 } else { 1.0 });
+                gfx::round_rect(dc, &pill, px(10), fill);
+                fill
+            } else {
+                theme.chrome
+            };
             let (title, dirty, failed) = tab_label(tab);
             let ink = if failed { theme.danger } else if chosen { theme.text } else { theme.secondary };
             let is_note = doc::note_id(tab).is_some();
             SelectObject(dc, if is_note && chosen { state.fonts.strong.into() } else { state.fonts.ui.into() });
-            gfx::text(dc, &title, &RECT { left: area.left + px(14), right: close.left - px(2), ..area }, ink, DT_LEFT | DT_END_ELLIPSIS);
+            gfx::text(dc, &title, &RECT { left: area.left + px(12), right: close.left - px(2), ..area }, ink, DT_LEFT | DT_END_ELLIPSIS);
             let close_hot = hovering(state.hwnd, &close);
-            if hovered || chosen {
+            if dirty && !hovered {
+                // Unsaved changes: a clear accent dot where the cross sits. Pointing at the tab
+                // swaps it for the cross, the way most editors do.
+                let x = (close.left + close.right) as f32 / 2.0;
+                let y = (close.top + close.bottom) as f32 / 2.0;
+                gfx::dot(dc, x, y, 8.0 * dpi as f32 / 96.0, theme.accent, base);
+            } else if hovered || chosen {
                 if close_hot {
-                    gfx::round_rect(dc, &close, px(6), theme.keycap);
+                    gfx::round_rect(dc, &close, px(6), base.mix(theme.text, 0.12));
                 }
-                SelectObject(dc, state.fonts.ui.into());
+                SelectObject(dc, state.fonts.small.into());
                 gfx::text(dc, "\u{2715}", &close, if close_hot { theme.text } else { theme.tertiary }, DT_CENTER);
-            } else if dirty {
-                let dot = RECT { left: close.left + px(8), top: area.top + px(16), right: close.left + px(15), bottom: area.top + px(23) };
-                gfx::round_rect(dc, &dot, px(7), theme.secondary);
-            }
-            if dirty && (hovered || chosen) && !close_hot {
-                // A dot beside the cross says there are unsaved changes.
-                let dot = RECT { left: close.left - px(6), top: area.top + px(17), right: close.left, bottom: area.top + px(23) };
-                gfx::round_rect(dc, &dot, px(6), theme.secondary);
             }
         }
         let menu = RECT { left: strip.right - px(44), top: strip.top + px(5), right: strip.right - px(8), bottom: strip.bottom - px(6) };
@@ -729,7 +752,7 @@ unsafe fn paint_tabs(state: &mut App, dc: HDC, strip: RECT) {
             // A small filled button, the one accent-coloured control in the strip.
             let width = update_width(state, dc) - px(6);
             let area = RECT { left: menu.left - px(6) - width, top: strip.top + px(8), right: menu.left - px(6), bottom: strip.bottom - px(9) };
-            let fill = if hovering(state.hwnd, &area) { theme.accent.mix(theme.text, 0.15) } else { theme.accent };
+            let fill = if hovering(state.hwnd, &area) { theme.accent.mix(theme.background, 0.15) } else { theme.accent };
             gfx::round_rect(dc, &area, px(8), fill);
             SelectObject(dc, state.fonts.strong.into());
             gfx::text(dc, label, &area, theme.on_accent, DT_CENTER);
@@ -845,6 +868,16 @@ fn layout(state: &mut App) {
     let sidebar = state.sidebar_width();
     let dpi = state.dpi;
     let px = |v: i32| scale(v, dpi);
+    if state.page.is_some() {
+        // The settings page covers the window: the fields and the document wait underneath.
+        unsafe {
+            for hidden in [Some(state.search), Some(state.bar_edit), Some(state.replace_edit), state.current()].into_iter().flatten() {
+                let _ = ShowWindow(hidden, SW_HIDE);
+            }
+        }
+        invalidate(state.hwnd);
+        return;
+    }
     unsafe {
         if sidebar > 0 {
             let height = px(20);
@@ -909,6 +942,8 @@ fn activate(state: &mut App, index: usize) {
     if index >= state.tabs.len() {
         return;
     }
+    // Opening or choosing a tab leaves the settings page.
+    state.page = None;
     if let Some(old) = state.current() {
         if Some(index) != state.active {
             unsafe {
@@ -1554,7 +1589,7 @@ mod cmd {
     pub const SORT_TITLE: usize = 23;
     pub const IMPORT_ORBIT: usize = 24;
     pub const DATA_FOLDER: usize = 25;
-    pub const ABOUT: usize = 26;
+    pub const SOURCE: usize = 26;
     pub const QUIT: usize = 27;
     pub const REOPEN: usize = 28;
     pub const EMPTY_TRASH: usize = 29;
@@ -1563,6 +1598,9 @@ mod cmd {
     pub const UPDATE: usize = 32;
     pub const AUTO_UPDATE: usize = 33;
     pub const SIGN_IN: usize = 34;
+    pub const SETTINGS: usize = 35;
+    pub const SIDEBAR_FILES: usize = 36;
+    pub const DARK_FILE_ICONS: usize = 37;
     pub const RECENT: usize = 1000;
     pub const NOTE_SIZE: usize = 3000;
     pub const CODE_SIZE: usize = 3100;
@@ -1648,55 +1686,31 @@ fn main_menu(state: &mut App, x: i32, y: i32) {
     if has_tab {
         menu.item(cmd::FIND, "Find\tCtrl+F", false).item(cmd::REPLACE, "Replace\tCtrl+H", false).item(cmd::GO_TO, "Go to line\tCtrl+G", false).separator();
     }
+    // Quick switches for what changes from moment to moment. Everything else is in Settings.
     let view = Menu::new();
-    view.item(cmd::THEME_SYSTEM, "Theme: follow Windows", s.theme == ThemeChoice::System)
-        .item(cmd::THEME_LIGHT, "Theme: light", s.theme == ThemeChoice::Light)
-        .item(cmd::THEME_DARK, "Theme: dark", s.theme == ThemeChoice::Dark)
-        .separator()
-        .item(cmd::SIDEBAR, "Sidebar\tCtrl+\\", state.sidebar_on())
+    let prose = state.current().is_some_and(is_prose);
+    view.item(cmd::SIDEBAR, "Sidebar\tCtrl+\\", state.sidebar_on())
         .item(cmd::FOCUS, "Distraction-free\tF11", state.focus_mode)
         .separator()
-        .item(cmd::WRAP_NOTES, "Wrap lines in notes and Markdown", s.word_wrap_notes)
-        .item(cmd::WRAP_FILES, "Wrap lines in files", s.word_wrap_files)
-        .item(cmd::LINE_NUMBERS, "Line numbers", s.line_numbers)
-        .item(cmd::SMOOTH, "Smooth scrolling", s.smooth_scrolling);
-    let note_sizes = Menu::new();
-    for (index, size) in Settings::NOTE_SIZES.iter().enumerate() {
-        note_sizes.item(cmd::NOTE_SIZE + index, &format!("{size} px"), s.note_text_size == *size);
-    }
-    let code_sizes = Menu::new();
-    for (index, size) in Settings::CODE_SIZES.iter().enumerate() {
-        code_sizes.item(cmd::CODE_SIZE + index, &format!("{size} px"), s.code_text_size == *size);
-    }
-    view.submenu("Note text size", note_sizes).submenu("Code text size", code_sizes);
+        .item(if prose { cmd::WRAP_NOTES } else { cmd::WRAP_FILES }, "Wrap long lines\tAlt+Z", if prose { s.word_wrap_notes } else { s.word_wrap_files })
+        .item(cmd::LINE_NUMBERS, "Line numbers", s.line_numbers);
     menu.submenu("View", view);
-    let editing = Menu::new();
-    editing.item(cmd::FORMAT, "Format Markdown as I type (notes)", s.format_as_you_type).item(cmd::VIM, "Vim keys", s.vim).separator().item(cmd::SPACES, "Indent new files with spaces", s.insert_spaces);
-    let tab_sizes = Menu::new();
-    for (index, size) in Settings::TAB_SIZES.iter().enumerate() {
-        tab_sizes.item(cmd::TAB_SIZE + index, &format!("{size}"), s.tab_size == *size);
-    }
-    editing.submenu("Tab size", tab_sizes);
-    menu.submenu("Editing", editing);
     let sort = Menu::new();
     sort.item(cmd::SORT_MODIFIED, "Last changed", s.sort == NoteSort::Modified).item(cmd::SORT_CREATED, "Created", s.sort == NoteSort::Created).item(cmd::SORT_TITLE, "Title", s.sort == NoteSort::Title);
     menu.submenu("Sort notes by", sort);
     menu.separator();
-    if util::orbit_database().is_some() {
-        menu.item(cmd::IMPORT_ORBIT, "Import notes from Orbit\u{2026}", false);
+    if let Some(label) = update::menu_label() {
+        menu.item(cmd::UPDATE, &label, false);
     }
-    menu.item(cmd::DEFAULT_APP, "Open text files with Slate\u{2026}", false);
-    menu.item(cmd::SIGN_IN, "Start Slate when I sign in", startup::enabled()).separator();
-    if update::menu_enabled() {
-        menu.item(cmd::UPDATE, &update::menu_label(), false);
-    } else {
-        menu.disabled(cmd::UPDATE, &update::menu_label());
-    }
-    menu.item(cmd::AUTO_UPDATE, "Check for updates automatically", s.check_updates).separator();
-    menu.item(cmd::DATA_FOLDER, "Open the data folder", false).item(cmd::ABOUT, "About Slate", false).separator().item(cmd::QUIT, "Quit\tCtrl+Q", false);
+    menu.item(cmd::SETTINGS, "Settings\tCtrl+,", false).separator().item(cmd::QUIT, "Quit\tCtrl+Q", false);
     let chosen = menu.show(state.hwnd, x, y, true);
     drop(menu);
     command(state, chosen);
+}
+
+/// Notes and Markdown files, which wrap by the notes' setting rather than the files'.
+fn is_prose(tab: HWND) -> bool {
+    doc::note_id(tab).is_some() || doc::file_path(tab).is_some_and(|p| Language::for_name(&p) == Language::Markdown)
 }
 
 fn open_url(url: &str) {
@@ -1799,6 +1813,11 @@ fn command(state: &mut App, id: usize) {
         cmd::WRAP_FILES => change_settings(state, |s| s.word_wrap_files = !s.word_wrap_files),
         cmd::LINE_NUMBERS => change_settings(state, |s| s.line_numbers = !s.line_numbers),
         cmd::SMOOTH => change_settings(state, |s| s.smooth_scrolling = !s.smooth_scrolling),
+        cmd::DARK_FILE_ICONS => {
+            state.settings.dark_file_icons = !state.settings.dark_file_icons;
+            state.save_settings();
+            file_icon::apply(state.settings.dark_file_icons);
+        }
         cmd::AUTO_UPDATE => {
             state.settings.check_updates = !state.settings.check_updates;
             state.save_settings();
@@ -1836,13 +1855,12 @@ fn command(state: &mut App, id: usize) {
                 ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), None, None, SW_SHOWNORMAL);
             }
         }
-        cmd::ABOUT => {
-            let text = format!(
-                "Slate {}\n\nNotes and plain-text files, in one light window.\n\nNotes are kept in {}.\n\nGeist is used under the SIL Open Font License.",
-                env!("CARGO_PKG_VERSION"),
-                state.dir.join("slate.db").display()
-            );
-            message(state.hwnd, &text, MB_ICONINFORMATION);
+        cmd::SOURCE => open_url(page::SOURCE),
+        cmd::SETTINGS => page::open(state),
+        cmd::SIDEBAR_FILES => {
+            state.settings.sidebar_with_files = !state.settings.sidebar_with_files;
+            state.save_settings();
+            layout(state);
         }
         cmd::QUIT => unsafe {
             let _ = PostMessageW(Some(state.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2083,8 +2101,7 @@ pub fn translate(msg: &MSG) -> bool {
     }
     if msg.message == WM_SYSKEYDOWN {
         if alt && !key_held(VK_CONTROL) && vk == 0x5A {
-            let prose = state.current().is_some_and(|tab| doc::note_id(tab).is_some() || doc::file_path(tab).is_some_and(|p| Language::for_name(&p) == Language::Markdown));
-            if prose {
+            if state.current().is_some_and(is_prose) {
                 command(state, cmd::WRAP_NOTES);
             } else {
                 command(state, cmd::WRAP_FILES);
@@ -2093,7 +2110,17 @@ pub fn translate(msg: &MSG) -> bool {
         }
         return false;
     }
+    if state.page.is_some() && focus == state.hwnd {
+        if page::key(state, key, ctrl, shift) {
+            return true;
+        }
+        // Any other shortcut leaves the page first, then does what it does.
+        if ctrl || matches!(key, VK_F3 | VK_F11) {
+            page::close(state);
+        }
+    }
     let taken = match (ctrl, shift, key) {
+        (true, false, VK_OEM_COMMA) => command_then(state, cmd::SETTINGS),
         (true, false, _) if vk == 0x4E => command_then(state, cmd::NEW_NOTE),
         (true, true, _) if vk == 0x4E => command_then(state, cmd::NEW_FILE),
         (true, false, _) if vk == 0x4F => command_then(state, cmd::OPEN),
@@ -2255,6 +2282,11 @@ fn mouse_move(state: &mut App, x: i32, y: i32) {
         layout(state);
         return;
     }
+    if state.page.is_some() {
+        page::mouse_move(state, x, y);
+        track_leave(state.hwnd);
+        return;
+    }
     let row = row_at(state, x, y).filter(|i| matches!(state.rows[*i].0, Row::Scope(..) | Row::Folder(..) | Row::NewFolder | Row::Note(_)));
     let tab = state.tab_hits.iter().position(|(area, _)| x >= area.left && x < area.right && y >= area.top && y < area.bottom);
     let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -2266,7 +2298,12 @@ fn mouse_move(state: &mut App, x: i32, y: i32) {
         state.hover_hot = hot;
         invalidate(state.hwnd);
     }
-    let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: state.hwnd, dwHoverTime: 0 };
+    track_leave(state.hwnd);
+}
+
+/// Asks for WM_MOUSELEAVE, so hover marks go when the pointer does.
+fn track_leave(hwnd: HWND) {
+    let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
     unsafe {
         let _ = TrackMouseEvent(&mut track);
     }
@@ -2278,6 +2315,10 @@ fn on_sidebar_edge(state: &App, x: i32) -> bool {
 }
 
 fn click(state: &mut App, x: i32, y: i32) {
+    if state.page.is_some() {
+        page::click(state, x, y);
+        return;
+    }
     if let Some((_, button)) = state.buttons.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).copied() {
         press(state, button);
         return;
@@ -2333,6 +2374,9 @@ fn click(state: &mut App, x: i32, y: i32) {
 }
 
 fn right_click(state: &mut App, x: i32, y: i32) {
+    if state.page.is_some() {
+        return;
+    }
     if let Some(index) = state.tab_hits.iter().position(|(area, _)| x >= area.left && x < area.right && y >= area.top && y < area.bottom) {
         tab_menu(state, index, x, y);
         return;
@@ -2386,6 +2430,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                 info.ptMinTrackSize = POINT { x: state.px(560), y: state.px(360) };
                 LRESULT(0)
             }
+            // The settings page takes keys itself, so it keeps the focus.
+            WM_SETFOCUS if state.page.is_some() => LRESULT(0),
             WM_SETFOCUS => {
                 match state.current() {
                     Some(tab) => doc::focus(tab),
@@ -2402,6 +2448,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
             WM_MOUSELEAVE => {
                 state.hover_row = None;
                 state.hover_tab = None;
+                page::mouse_leave(state);
                 invalidate(hwnd);
                 LRESULT(0)
             }
@@ -2429,6 +2476,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
             }
             WM_MBUTTONUP => {
                 let (x, y) = (util::loword(lparam.0), util::hiword(lparam.0));
+                if state.page.is_some() {
+                    return LRESULT(0);
+                }
                 if let Some(index) = state.tab_hits.iter().position(|(a, _)| x >= a.left && x < a.right && y >= a.top && y < a.bottom) {
                     close_tab(state, index, true);
                 }
@@ -2441,7 +2491,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
             WM_MOUSEWHEEL => {
                 let mut point = POINT { x: util::loword(lparam.0), y: util::hiword(lparam.0) };
                 let _ = ScreenToClient(hwnd, &mut point);
-                if point.x < state.sidebar_width() {
+                if state.page.is_some() {
+                    page::wheel(state, (wparam.0 >> 16) as i16 as i32);
+                } else if point.x < state.sidebar_width() {
                     let delta = (wparam.0 >> 16) as i16 as i32;
                     state.scroll -= delta * state.px(NOTE_ROW) * 3 / 2 / 120;
                     clamp_scroll(state);
@@ -2461,6 +2513,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                         find_as_typed(state);
                         refresh_find(state);
                     }
+                } else if code == 0 && lparam.0 == 0 {
+                    // A command on its own, as a menu or accelerator sends it.
+                    command(state, wparam.0 & 0xFFFF);
                 }
                 LRESULT(0)
             }
@@ -2520,6 +2575,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
             update::WM_UPDATE => {
                 match update::on_message(lparam) {
                     update::Outcome::Nothing => {}
+                    // The settings page shows the answer in place.
+                    update::Outcome::Tell(_) if state.page.is_some() => {}
                     update::Outcome::Tell(text) => {
                         message(hwnd, &text, MB_ICONINFORMATION);
                     }
@@ -2636,6 +2693,8 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
     if let Some(store) = store.as_ref() {
         let _ = store.purge_trash(slate_data::TRASH_DAYS);
     }
+    // Setup writes the light icon, so after an update this puts the chosen one back.
+    file_icon::apply(settings.dark_file_icons);
     let theme = Theme::pick(settings.theme);
     set_menu_theme(theme.dark);
     unsafe {
@@ -2700,6 +2759,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             peek: false,
             resizing: false,
             untitled: 0,
+            page: None,
             settings,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);

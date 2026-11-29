@@ -63,10 +63,13 @@ nothing when the body hasn't changed.
 | File | What it does |
 | --- | --- |
 | `main.rs` | Single instance: a named mutex, with `WM_COPYDATA` passing files to the running copy. `--quit` asks the running copy to save and close (for the installer). It also runs the message loop. |
+| `app/page.rs` | The settings page, painted in place of the window's contents while it's open: a rail of four pages (General, Editor, Windows, About) like the suite's other apps, and plain rows split by hairlines. |
 | `app.rs` | The main window. It paints the sidebar, tab strip, find bar and empty state with GDI into one buffer. Its child windows are only the text fields and the documents. It handles menus, shortcuts, the session, hot exit and changes on disk. |
 | `doc.rs` | One tab: a child window holding a RichEdit, a line-number gutter and a status bar. It's either a note or a file. |
 | `saver.rs` | Saves notes on their own thread, with their own SQLite connection, so typing never waits on the disk. Several queued saves of one note collapse to the newest. |
 | `update.rs` | New versions from GitHub releases: a daily look, a checked download, and Setup's update mode or a swapped portable exe (see "Updating"). |
+| `popup.rs` | Slate's own drop-down list: a rounded panel with Windows 11's border and shadow. Like a menu, it never takes the focus; it holds the mouse and runs its own message loop until something's chosen. |
+| `file_icon.rs` | Which page icon (light or dark) text files get in File Explorer: the "Dark file icons" setting rewrites the file type's DefaultIcon. |
 | `startup.rs` | "Start Slate when I sign in": the Run-key value the installer's option writes too. |
 | `files.rs` | Safe writes (a temp file beside the target, then `ReplaceFileW`), the open and save dialogs, and dropped files. |
 | `gfx.rs`, `theme.rs` | Fonts (Geist built in, privately loaded), colours, and double-buffered painting. |
@@ -112,8 +115,13 @@ cover the area being painted. While a glide runs, background colouring and RichE
 background layout (up to 0.1 s a tick in a big file) wait. It follows Windows' Animation effects
 setting.
 
-**Native menus, not a settings window.** Every setting lives in the "⋯" menu, which follows the dark
-theme through uxtheme's `SetPreferredAppMode`. The encoding, line-ending, language and indentation
+**A settings page, not a settings window.** Ctrl+, (or Settings in the ⋯ menu) puts the settings
+page in place of the window's contents, as Windows 11's own apps do, and Esc goes back. A rail
+holds its four pages, as in Orbit's settings. Each setting is a row with a line saying what it does,
+and changes apply and save at once, so there's no OK button. The theme is a segmented switch, the
+other choices open Slate's own list (`popup.rs`), and it all works from the keyboard (Tab and the
+arrow keys, Space and Enter, Ctrl+Tab for the next page). The ⋯ menu keeps the actions and quick switches (sidebar, distraction-free, wrap,
+line numbers, sort). Menus follow the dark theme through uxtheme's `SetPreferredAppMode`. The encoding, line-ending, language and indentation
 items in the status bar each open a small menu.
 
 ## Data
@@ -160,12 +168,12 @@ text extension's `OpenWithProgids`, to `Applications\slate.exe\SupportedTypes`, 
 reserves for the user. Uninstalling removes only Slate's own values, and asks before deleting
 notes and settings, defaulting to keeping them. The extension list lives in the script's `[Code]`.
 "Start Slate when I sign in" is off unless ticked; it writes `"…\slate.exe" --minimized` to the
-Run key, the same value the ⋯ menu's switch writes, so the two agree.
+Run key, the same value the settings page's switch writes, so the two agree.
 
 ## Updating
 
-It follows Prism's updater. About 10 seconds after starting, and then once a day (the ⋯ menu turns
-it off), Slate asks GitHub's API for the latest release of `Beroris/slate`, and nothing else. A
+It follows Prism's updater. About 10 seconds after starting, and then once a day (Settings turns it
+off), Slate asks GitHub's API for the latest release of `Beroris/slate`, and nothing else. A
 newer one downloads in the background, only from github.com, and is checked against the size and
 SHA-256 GitHub lists. Then an "Update" button appears beside the ⋯ menu:
 

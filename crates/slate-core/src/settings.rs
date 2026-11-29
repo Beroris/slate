@@ -57,6 +57,8 @@ pub struct Settings {
     pub recent_files: Vec<String>,
     /// Orbit's notes were offered for import once, so the offer isn't repeated.
     pub offered_orbit_import: bool,
+    /// Text files that open in Slate get a dark page icon in File Explorer, not a light one.
+    pub dark_file_icons: bool,
 }
 
 impl Settings {
@@ -113,6 +115,7 @@ impl Default for Settings {
             window: None,
             recent_files: Vec::new(),
             offered_orbit_import: false,
+            dark_file_icons: false,
         }
     }
 }

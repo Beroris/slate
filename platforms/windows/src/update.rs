@@ -281,21 +281,13 @@ pub fn page() -> String {
     if page.starts_with(feed::DOWNLOADS_FROM) { page } else { feed::RELEASES_PAGE.to_string() }
 }
 
-/// The ⋯ menu's item for updates, as the update has got to.
-pub fn menu_label() -> String {
+/// The ⋯ menu's item while there's a new version to have, or None.
+pub fn menu_label() -> Option<String> {
     match phase() {
-        Phase::Ready(version) => format!("Install Slate {version} and restart"),
-        Phase::Available(version) => format!("Get Slate {version}\u{2026}"),
-        Phase::Downloading(version) => format!("Downloading Slate {version}\u{2026}"),
-        Phase::Checking => "Looking for updates\u{2026}".into(),
-        Phase::Installing => "Installing\u{2026}".into(),
-        Phase::Idle | Phase::UpToDate | Phase::Failed(_) => "Check for updates".into(),
+        Phase::Ready(version) => Some(format!("Install Slate {version} and restart")),
+        Phase::Available(version) => Some(format!("Get Slate {version}\u{2026}")),
+        _ => None,
     }
-}
-
-/// Whether the ⋯ menu's item does anything now, rather than wait for news.
-pub fn menu_enabled() -> bool {
-    !matches!(phase(), Phase::Checking | Phase::Downloading(_) | Phase::Installing)
 }
 
 // --- On the worker ---------------------------------------------------------------------------
