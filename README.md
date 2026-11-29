@@ -33,8 +33,11 @@ same encoding, same line endings. It starts in under a tenth of a second and idl
   Closing Slate never asks you anything.
 - Dark and light themes, following Windows by default.
 - Smooth scrolling with the mouse wheel. It follows Windows' "Animation effects" setting, and
-  the ⋯ menu turns it off.
+  Settings turns it off.
 - A distraction-free mode (F11), and Vim keys if you want them.
+- A proper settings page (Ctrl+,): four pages of options, each saying what it does, and
+  applied the moment you change it.
+- Its own file icons in File Explorer: a page with Slate's lines on it, light or dark.
 - Updates itself from GitHub: an "Update" button appears when a new version is downloaded and
   checked. It can also start when you sign in (off unless you turn it on).
 - Copies your Orbit notes in, if you have any. Orbit isn't touched.
@@ -82,6 +85,7 @@ makes `target\release\slate.exe`.
 | Ctrl+\ | Sidebar |
 | F11 | Distraction-free |
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom |
+| Ctrl+, | Settings |
 
 Everything else is in the ⋯ menu at the top right.
 

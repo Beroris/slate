@@ -2521,7 +2521,7 @@ unsafe fn paint_status(state: &mut Doc, dc: HDC, rect: RECT, px: impl Fn(i32) ->
             let (fill, ink) = match vim.mode() {
                 Mode::Normal => (theme.keycap, theme.text),
                 Mode::Insert => (theme.accent, theme.on_accent),
-                Mode::Visual | Mode::VisualLine => (theme.accent.mix(theme.text, 0.3), theme.on_accent),
+                Mode::Visual | Mode::VisualLine => (theme.secondary, theme.on_accent),
             };
             gfx::round_rect(dc, &pill, px(8), fill);
             gfx::text(dc, name, &pill, ink, DT_CENTER);

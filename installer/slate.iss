@@ -71,9 +71,10 @@ Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Notes 
 Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Notes and text files"; Tasks: desktopicon; Check: not IsUpdate
 
 [Registry]
-; The file type Slate offers for text files: its name, icon and how to open one.
+; The file type Slate offers for text files: its name, icon and how to open one. The icon is a
+; page with a small Slate badge (resource 2 in the exe), not the app icon itself.
 Root: HKCU; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueData: "Text file"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: """{app}\{#AppExe}"",0"
+Root: HKCU; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: """{app}\{#AppExe}"",-2"
 Root: HKCU; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
 ; Slate as an application, so "Open with" can list it for any file the user picks it for.
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExe}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#AppName}"; Flags: uninsdeletekey

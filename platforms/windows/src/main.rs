@@ -8,8 +8,10 @@
 mod app;
 mod clipboard;
 mod doc;
+mod file_icon;
 mod files;
 mod gfx;
+mod popup;
 mod saver;
 mod startup;
 mod theme;

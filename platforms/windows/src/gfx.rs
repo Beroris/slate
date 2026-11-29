@@ -21,6 +21,7 @@ impl Rgb {
 }
 
 pub fn create_font(face: &str, height_px: i32, weight: i32) -> HFONT {
+    let (face, weight) = weight_face(face, weight);
     let name = wide(face);
     unsafe {
         CreateFontW(
@@ -44,14 +45,38 @@ pub fn create_font(face: &str, height_px: i32, weight: i32) -> HFONT {
 
 /// Geist, the interface typeface, built into the exe and scaled up 3% so it sits as large as
 /// Inter. See `assets/fonts/Geist-LICENSE.txt`.
-const GEIST: &[u8] = include_bytes!("../../../assets/fonts/GeistVariable.ttf");
+///
+/// GDI can't pick a weight from a variable font: asked for 500 or 600, it smears the Regular
+/// outlines wider. So three real weights are cut from `GeistVariable.ttf`, each a face of its
+/// own (`fonttools varLib.instancer GeistVariable.ttf wght=500 --update-name-table --static`).
+/// The interface asks for "Geist" at a weight, and `weight_face` picks the real one.
+const GEIST: [(&[u8], &str); 3] = [
+    (include_bytes!("../../../assets/fonts/Geist-Regular.ttf"), "Geist"),
+    (include_bytes!("../../../assets/fonts/Geist-Medium.ttf"), "Geist Medium"),
+    (include_bytes!("../../../assets/fonts/Geist-SemiBold.ttf"), "Geist SemiBold"),
+];
 const GEIST_FACE: &str = "Geist";
 
 /// Makes Geist available to GDI in this process only: nothing is installed on the system.
 fn load_geist() -> bool {
-    let mut count = 0u32;
-    let handle = unsafe { AddFontMemResourceEx(GEIST.as_ptr() as *const _, GEIST.len() as u32, None, &mut count) };
-    !handle.is_invalid() && count > 0
+    GEIST.iter().all(|(data, _)| {
+        let mut count = 0u32;
+        let handle = unsafe { AddFontMemResourceEx(data.as_ptr() as *const _, data.len() as u32, None, &mut count) };
+        !handle.is_invalid() && count > 0
+    })
+}
+
+/// The face and weight to ask GDI for. Geist's heavier weights are faces of their own, asked for
+/// at their own weight so GDI doesn't embolden them again; 700 and up get SemiBold too.
+fn weight_face(face: &str, weight: i32) -> (&str, i32) {
+    if face != GEIST_FACE {
+        return (face, weight);
+    }
+    match weight {
+        ..450 => (GEIST[0].1, 400),
+        450..550 => (GEIST[1].1, 500),
+        _ => (GEIST[2].1, 600),
+    }
 }
 
 /// Whether GDI really gives `name` when asked for it, rather than a stand-in.
@@ -99,6 +124,36 @@ pub fn fill(dc: HDC, rect: &RECT, color: Rgb) {
         let brush = CreateSolidBrush(color.colorref());
         FillRect(dc, rect, brush);
         let _ = DeleteObject(brush.into());
+    }
+}
+
+/// A smooth filled circle on a known plain background. GDI's own circles have stepped edges,
+/// which show at this size, so each pixel is blended by how much of it the circle covers.
+pub fn dot(dc: HDC, center_x: f32, center_y: f32, diameter: f32, color: Rgb, back: Rgb) {
+    let radius = diameter / 2.0;
+    let left = (center_x - radius).floor() as i32;
+    let top = (center_y - radius).floor() as i32;
+    let right = (center_x + radius).ceil() as i32;
+    let bottom = (center_y + radius).ceil() as i32;
+    for y in top..bottom {
+        for x in left..right {
+            // 4 × 4 samples per pixel.
+            let mut inside = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let dx = x as f32 + (sx as f32 + 0.5) / 4.0 - center_x;
+                    let dy = y as f32 + (sy as f32 + 0.5) / 4.0 - center_y;
+                    if dx * dx + dy * dy <= radius * radius {
+                        inside += 1;
+                    }
+                }
+            }
+            if inside > 0 {
+                unsafe {
+                    let _ = SetPixelV(dc, x, y, back.mix(color, inside as f32 / 16.0).colorref());
+                }
+            }
+        }
     }
 }
 
