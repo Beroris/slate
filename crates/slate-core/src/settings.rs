@@ -41,6 +41,10 @@ pub struct Settings {
     pub smooth_scrolling: bool,
     /// Look for a new version on GitHub shortly after starting and once a day.
     pub check_updates: bool,
+    /// A Markdown or HTML file's preview sits beside its text, rather than in its place.
+    pub preview_beside: bool,
+    /// Scrolling the text scrolls its preview to the same place, and the other way round.
+    pub preview_scrolls_together: bool,
     pub tab_size: u8,
     /// Tab puts in spaces rather than a tab character, in files that don't already use tabs.
     pub insert_spaces: bool,
@@ -105,6 +109,8 @@ impl Default for Settings {
             line_numbers: true,
             smooth_scrolling: true,
             check_updates: true,
+            preview_beside: false,
+            preview_scrolls_together: true,
             tab_size: 4,
             insert_spaces: true,
             sidebar_visible: true,

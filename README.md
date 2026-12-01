@@ -26,6 +26,9 @@ same encoding, same line endings. It starts in under a tenth of a second and idl
 - Opens as a plain editor: the notes sidebar steps aside while a file is in front (Ctrl+\ brings
   it back, and Slate remembers which you prefer).
 - Notices when another program changes a file.
+- Shows a Markdown or HTML file as it looks rendered (Ctrl+Shift+V, or the book button beside
+  the menu), in place of the text or beside it. It keeps up as you type, and the two scroll
+  together (Settings or the View menu turns that off).
 - Comfortable with big files: a 20 MB log opens in about a second.
 
 **Everywhere**
@@ -84,6 +87,7 @@ makes `target\release\slate.exe`.
 | Alt+Z | Word wrap |
 | Ctrl+\ | Sidebar |
 | F11 | Distraction-free |
+| Ctrl+Shift+V | Preview a Markdown or HTML file |
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom |
 | Ctrl+, | Settings |
 
@@ -91,8 +95,9 @@ Everything else is in the ⋯ menu at the top right.
 
 ## How it's built
 
-Rust, Win32, GDI and Windows' own RichEdit control. There's no web view and no runtime to install.
-Notes live in SQLite. See [docs/architecture.md](docs/architecture.md).
+Rust, Win32, GDI, DirectWrite and Windows' own RichEdit control, with no runtime to install. The
+preview is the one place a web view is used: it borrows the WebView2 that Windows 11 ships with,
+only while a preview is open. Notes live in SQLite. See [docs/architecture.md](docs/architecture.md).
 
 ## License
 

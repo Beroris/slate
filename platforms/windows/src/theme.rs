@@ -11,21 +11,37 @@ use windows::core::w;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub dark: bool,
+    /// The page: the document, the active tab and the find bar.
     pub background: Rgb,
+    /// Interface text.
     pub text: Rgb,
+    /// Text in the document, a touch softer than the interface.
+    pub body_text: Rgb,
     pub secondary: Rgb,
     pub tertiary: Rgb,
-    /// A hovered or chosen row.
+    /// A chosen row.
     pub selection: Rgb,
+    /// A row or quiet button under the pointer.
+    pub hover: Rgb,
     pub divider: Rgb,
+    /// The 1px outline of fields and standing buttons.
+    pub edge: Rgb,
+    /// The Windows accent, made readable on this theme.
     pub accent: Rgb,
     pub on_accent: Rgb,
+    /// The accent faded into the surface, for things that are on but quiet.
+    pub accent_soft: Rgb,
+    /// Standing buttons and keycaps.
     pub keycap: Rgb,
+    pub keycap_hover: Rgb,
     pub field: Rgb,
+    /// Raised panels: dialogs.
+    pub card: Rgb,
     pub sidebar: Rgb,
     /// The tab strip.
     pub chrome: Rgb,
     pub danger: Rgb,
+    pub on_danger: Rgb,
     pub warning: Rgb,
     // Code colours.
     pub keyword: Rgb,
@@ -37,22 +53,32 @@ pub struct Theme {
     pub high_contrast: bool,
 }
 
+// The Bero Suite's neutral greys, shared with Task Manager: a dark window base for the sidebar and
+// tab strip, a lighter page, and hairline edges. Colour is rare: the accent marks focus, what's
+// switched on, and one main button.
 const DARK: Theme = Theme {
     dark: true,
-    background: Rgb(22, 22, 25),
-    text: Rgb(236, 236, 240),
-    secondary: Rgb(160, 160, 170),
-    tertiary: Rgb(112, 112, 122),
-    selection: Rgb(42, 42, 48),
-    divider: Rgb(40, 40, 46),
-    accent: Rgb(236, 236, 240),
-    on_accent: Rgb(22, 22, 25),
-    keycap: Rgb(46, 46, 52),
-    field: Rgb(32, 32, 37),
-    sidebar: Rgb(16, 16, 19),
-    chrome: Rgb(16, 16, 19),
-    danger: Rgb(248, 113, 113),
-    warning: Rgb(251, 191, 36),
+    background: Rgb(0x17, 0x17, 0x17),
+    text: Rgb(0xff, 0xff, 0xff),
+    body_text: Rgb(0xe3, 0xe3, 0xe3),
+    secondary: Rgb(0xc5, 0xc5, 0xc5),
+    tertiary: Rgb(0x9a, 0x9a, 0x9a),
+    selection: Rgb(0x24, 0x24, 0x24),
+    hover: Rgb(0x1c, 0x1c, 0x1c),
+    divider: Rgb(0x26, 0x26, 0x26),
+    edge: Rgb(0x30, 0x30, 0x30),
+    accent: Rgb(0x60, 0xcd, 0xff),
+    on_accent: Rgb(0, 0, 0),
+    accent_soft: Rgb(0x60, 0xcd, 0xff),
+    keycap: Rgb(0x23, 0x23, 0x23),
+    keycap_hover: Rgb(0x2a, 0x2a, 0x2a),
+    field: Rgb(0x1e, 0x1e, 0x1e),
+    card: Rgb(0x1c, 0x1c, 0x1c),
+    sidebar: Rgb(0x10, 0x10, 0x10),
+    chrome: Rgb(0x10, 0x10, 0x10),
+    danger: Rgb(0xf8, 0x71, 0x71),
+    on_danger: Rgb(0x1a, 0x05, 0x05),
+    warning: Rgb(0xf5, 0xb0, 0x42),
     keyword: Rgb(196, 160, 255),
     string: Rgb(152, 211, 150),
     comment: Rgb(112, 118, 132),
@@ -64,20 +90,27 @@ const DARK: Theme = Theme {
 
 const LIGHT: Theme = Theme {
     dark: false,
-    background: Rgb(255, 255, 255),
-    text: Rgb(28, 28, 32),
-    secondary: Rgb(92, 92, 102),
-    tertiary: Rgb(140, 140, 150),
-    selection: Rgb(236, 236, 241),
-    divider: Rgb(228, 228, 234),
-    accent: Rgb(28, 28, 32),
-    on_accent: Rgb(255, 255, 255),
-    keycap: Rgb(234, 234, 240),
-    field: Rgb(255, 255, 255),
-    sidebar: Rgb(246, 246, 249),
-    chrome: Rgb(246, 246, 249),
-    danger: Rgb(185, 28, 28),
-    warning: Rgb(161, 98, 7),
+    background: Rgb(0xff, 0xff, 0xff),
+    text: Rgb(0x1b, 0x1b, 0x1b),
+    body_text: Rgb(0x2b, 0x2b, 0x2b),
+    secondary: Rgb(0x5d, 0x5d, 0x5d),
+    tertiary: Rgb(0x6e, 0x6e, 0x6e),
+    selection: Rgb(0xe6, 0xe6, 0xe6),
+    hover: Rgb(0xec, 0xec, 0xec),
+    divider: Rgb(0xe5, 0xe5, 0xe5),
+    edge: Rgb(0xdc, 0xdc, 0xdc),
+    accent: Rgb(0x00, 0x5f, 0xb8),
+    on_accent: Rgb(0xff, 0xff, 0xff),
+    accent_soft: Rgb(0x00, 0x5f, 0xb8),
+    keycap: Rgb(0xfe, 0xfe, 0xfe),
+    keycap_hover: Rgb(0xf6, 0xf6, 0xf6),
+    field: Rgb(0xfe, 0xfe, 0xfe),
+    card: Rgb(0xff, 0xff, 0xff),
+    sidebar: Rgb(0xf3, 0xf3, 0xf3),
+    chrome: Rgb(0xf3, 0xf3, 0xf3),
+    danger: Rgb(0xb9, 0x1c, 0x1c),
+    on_danger: Rgb(0xff, 0xff, 0xff),
+    warning: Rgb(0xce, 0x7a, 0x06),
     keyword: Rgb(124, 58, 237),
     string: Rgb(21, 128, 61),
     comment: Rgb(132, 136, 148),
@@ -86,6 +119,60 @@ const LIGHT: Theme = Theme {
     punct: Rgb(100, 100, 112),
     high_contrast: false,
 };
+
+/// The Windows accent colour, if Windows says what it is.
+fn system_accent() -> Option<Rgb> {
+    let mut value = 0u32;
+    let mut size = 4u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\DWM"),
+            w!("AccentColor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut _ as *mut _),
+            Some(&mut size),
+        )
+    };
+    // Stored as 0xAABBGGRR.
+    status.is_ok().then_some(Rgb(value as u8, (value >> 8) as u8, (value >> 16) as u8))
+}
+
+fn linear(channel: u8) -> f64 {
+    let c = channel as f64 / 255.0;
+    if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn luminance(c: Rgb) -> f64 {
+    0.2126 * linear(c.0) + 0.7152 * linear(c.1) + 0.0722 * linear(c.2)
+}
+
+/// WCAG contrast between two colours.
+fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// The accent moved toward white (dark) or black (light) until it stands out from the page, as in
+/// Task Manager.
+fn readable_accent(accent: Rgb, background: Rgb, dark: bool) -> Rgb {
+    let target = if dark { Rgb(255, 255, 255) } else { Rgb(0, 0, 0) };
+    let mut c = accent;
+    for _ in 0..24 {
+        if contrast(c, background) >= 3.6 {
+            break;
+        }
+        c = c.mix(target, 0.08);
+    }
+    c
+}
+
+/// Black or white, whichever reads better on a fill.
+fn ink_on(fill: Rgb) -> Rgb {
+    if contrast(fill, Rgb(0, 0, 0)) >= contrast(fill, Rgb(255, 255, 255)) { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) }
+}
 
 pub fn is_high_contrast() -> bool {
     let mut info = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
@@ -120,6 +207,26 @@ impl Theme {
             ThemeChoice::Light => false,
         };
         let mut theme = if dark { DARK } else { LIGHT };
+        if let Some(accent) = system_accent() {
+            theme.accent = readable_accent(accent, theme.background, dark);
+            theme.on_accent = ink_on(theme.accent);
+        }
+        // A faint tint of the accent; fainter still if accent text on it wouldn't read, even
+        // hovered. A grey accent can't get there by fading, so it's then made deeper as well.
+        let target = if dark { Rgb(255, 255, 255) } else { Rgb(0, 0, 0) };
+        let mut fade = if dark { 0.8 } else { 0.86 };
+        for _ in 0..40 {
+            theme.accent_soft = theme.accent.mix(theme.chrome, fade);
+            if contrast(theme.accent, theme.accent_soft.mix(theme.accent, 0.12)) >= 4.5 {
+                break;
+            }
+            if fade < 0.97 {
+                fade += 0.03;
+            } else {
+                theme.accent = theme.accent.mix(target, 0.06);
+            }
+        }
+        theme.on_accent = ink_on(theme.accent);
         theme.high_contrast = is_high_contrast();
         theme
     }
@@ -130,7 +237,7 @@ impl Theme {
             return if matches!(tone, Tone::Link | Tone::Accent) { self.accent } else { self.text };
         }
         match tone {
-            Tone::Text => self.text,
+            Tone::Text => self.body_text,
             Tone::Marker => self.tertiary,
             Tone::Muted => self.secondary,
             Tone::Link | Tone::Accent => self.accent,

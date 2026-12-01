@@ -3,12 +3,13 @@
 //! plain rows split by hairlines, each with a title, a line saying what it does, and a switch, a
 //! choice or a button on the right. Changes apply at once and are saved straight away.
 //!
-//! Everything is painted with GDI like the rest of the window, and works from the keyboard: the
+//! Everything is painted like the rest of the window, and works from the keyboard: the
 //! arrow keys and Tab move between settings, Space or Enter changes one, Ctrl+Tab changes page,
 //! Esc goes back.
 
-use super::{App, cmd, command, layout, update_title};
-use crate::gfx::{self, Rgb};
+use super::{App, RADIUS, cmd, command, layout, update_title};
+use crate::gfx::{self, Icon, Rgb};
+use crate::menu::{Corner, Menu};
 use crate::util::{self, scale};
 use crate::{startup, update};
 use slate_core::settings::{NoteSort, Settings, ThemeChoice};
@@ -32,19 +33,11 @@ pub const SOURCE: &str = "https://github.com/Beroris/slate";
 
 /// The pages: name, the line under its title, and its icon.
 const PAGES: [(&str, &str, Icon); 4] = [
-    ("General", "How Slate looks, and keeping it up to date.", Icon::General),
-    ("Editor", "How notes and files behave as you write.", Icon::Editor),
-    ("Windows", "How Slate fits in with Windows.", Icon::Windows),
-    ("About", "Where your notes are kept, and where Slate comes from.", Icon::About),
+    ("General", "How Slate looks, and keeping it up to date.", Icon::Sliders),
+    ("Editor", "How notes and files behave as you write.", Icon::Lines),
+    ("Windows", "How Slate fits in with Windows.", Icon::Window),
+    ("About", "Where your notes are kept, and where Slate comes from.", Icon::Info),
 ];
-
-#[derive(Clone, Copy)]
-enum Icon {
-    General,
-    Editor,
-    Windows,
-    About,
-}
 
 #[derive(Default)]
 pub struct Page {
@@ -180,6 +173,9 @@ fn lines(state: &App, section: usize) -> Vec<Line> {
             switch("sidebar-files", "Show notes beside files", "Off opens files as a plain editor. Ctrl+\\ shows or hides the notes either way.", s.sidebar_with_files, cmd::SIDEBAR_FILES),
             switch("wrap-files", "Wrap long lines", "In code and plain-text files. Alt+Z switches it.", s.word_wrap_files, cmd::WRAP_FILES),
             switch("line-numbers", "Line numbers", "Beside code and plain-text files.", s.line_numbers, cmd::LINE_NUMBERS),
+            Line::Section("Preview"),
+            switch("preview-beside", "Preview beside the text", "Markdown and HTML files show their preview next to the text. Off shows it in place of the text.", s.preview_beside, cmd::PREVIEW_BESIDE),
+            switch("preview-scroll", "Scroll the text and preview together", "Scrolling one moves the other to the same place.", s.preview_scrolls_together, cmd::PREVIEW_SCROLL),
             Line::Section("Editing"),
             choice(
                 "tab-size",
@@ -250,12 +246,7 @@ pub fn close(state: &mut App) {
     }
     layout(state);
     match state.current() {
-        Some(tab) => {
-            unsafe {
-                let _ = ShowWindow(tab, SW_SHOW);
-            }
-            crate::doc::focus(tab);
-        }
+        Some(tab) => super::focus_tab(state, tab),
         None => unsafe {
             let _ = SetFocus(Some(state.search));
         },
@@ -282,7 +273,7 @@ struct Colours {
     page: Rgb,
     /// The version card.
     card: Rgb,
-    /// A button's or a chosen segment's fill, and a quiet control's hover.
+    /// A button's or a chosen segment's fill.
     control: Rgb,
     /// A button's or segmented control's outline.
     edge: Rgb,
@@ -292,42 +283,9 @@ struct Colours {
 
 fn colours(state: &App) -> Colours {
     let theme = state.theme;
-    if theme.dark {
-        Colours { rail: theme.sidebar, page: theme.background, card: Rgb(28, 28, 32), control: Rgb(44, 44, 51), edge: Rgb(54, 54, 62), well: Rgb(28, 28, 32) }
-    } else {
-        Colours { rail: theme.sidebar, page: theme.background, card: Rgb(250, 250, 252), control: theme.background, edge: Rgb(222, 222, 228), well: Rgb(240, 240, 244) }
-    }
-}
-
-fn pen(width: i32, color: Rgb) -> HPEN {
-    let brush = LOGBRUSH { lbStyle: BS_SOLID, lbColor: color.colorref(), lbHatch: 0 };
-    unsafe { ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, width.max(1) as u32, &brush, None) }
-}
-
-fn lines_with(dc: HDC, width: i32, color: Rgb, strokes: &[&[POINT]]) {
-    unsafe {
-        let pen = pen(width, color);
-        let previous = SelectObject(dc, pen.into());
-        for stroke in strokes {
-            let _ = Polyline(dc, stroke);
-        }
-        SelectObject(dc, previous);
-        let _ = DeleteObject(pen.into());
-    }
-}
-
-/// An outlined shape with a round pen and no fill: a rounded box, or a circle when `radius` is
-/// half its size.
-fn outline(dc: HDC, rect: &RECT, radius: i32, width: i32, color: Rgb) {
-    unsafe {
-        let pen = pen(width, color);
-        let previous_pen = SelectObject(dc, pen.into());
-        let previous_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        let _ = RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-        SelectObject(dc, previous_pen);
-        SelectObject(dc, previous_brush);
-        let _ = DeleteObject(pen.into());
-    }
+    // A segmented control's well is sunk a shade below the page.
+    let well = if theme.dark { theme.sidebar } else { theme.hover };
+    Colours { rail: theme.sidebar, page: theme.background, card: theme.card, control: theme.keycap, edge: theme.edge, well }
 }
 
 /// A smooth circle with its top left at (x, y), on a plain `back`.
@@ -340,30 +298,10 @@ fn inside(rect: &RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
-/// The rail's page icons: thin line drawings centred on (x, y), 16px across.
-fn paint_icon(dc: HDC, icon: Icon, x: i32, y: i32, px: &dyn Fn(i32) -> i32, color: Rgb, back: Rgb) {
-    let w = (px(3) / 2).max(1);
-    let p = |dx: i32, dy: i32| POINT { x: x + px(dx), y: y + px(dy) };
-    match icon {
-        Icon::General => {
-            // Two sliders.
-            lines_with(dc, w, color, &[&[p(-7, -3), p(7, -3)], &[p(-7, 4), p(7, 4)]]);
-            for (cx, cy) in [(-2, -3), (3, 4)] {
-                circle(dc, x + px(cx) - px(3), y + px(cy) - px(3), px(6), color, back);
-                circle(dc, x + px(cx) - px(3) + w, y + px(cy) - px(3) + w, px(6) - w * 2, back, color);
-            }
-        }
-        Icon::Editor => lines_with(dc, w, color, &[&[p(-7, -5), p(7, -5)], &[p(-7, 0), p(4, 0)], &[p(-7, 5), p(0, 5)]]),
-        Icon::Windows => {
-            outline(dc, &RECT { left: x - px(8), top: y - px(7), right: x + px(8), bottom: y + px(7) }, px(4), w, color);
-            lines_with(dc, w, color, &[&[p(-7, -3), p(7, -3)]]);
-        }
-        Icon::About => {
-            outline(dc, &RECT { left: x - px(8), top: y - px(8), right: x + px(8), bottom: y + px(8) }, px(16), w, color);
-            lines_with(dc, w, color, &[&[p(0, -1), p(0, 4)]]);
-            circle(dc, x - px(1), y - px(5), px(2).max(2), color, back);
-        }
-    }
+/// A 16px line icon centred on (x, y).
+fn paint_icon(dc: HDC, icon: Icon, x: i32, y: i32, px: &dyn Fn(i32) -> i32, color: Rgb) {
+    let half = px(8);
+    gfx::icon(dc, &RECT { left: x - half, top: y - half, right: x + half, bottom: y + half }, icon, px(16), color);
 }
 
 /// The content column: from beside the rail, up to `COLUMN` wide.
@@ -442,15 +380,9 @@ pub fn paint(state: &mut App, dc: HDC, client: RECT) {
         gfx::fill(dc, &RECT { left: rail_right - px(1).max(1), ..rail }, theme.divider);
         let back = RECT { left: rail.left + px(8), top: px(12), right: rail_right - px(8), bottom: px(12 + 36) };
         if hover == Some(Hit::Back) {
-            gfx::round_rect(dc, &back, px(8), theme.selection);
+            gfx::round_rect(dc, &back, px(RADIUS), theme.hover);
         }
-        let (cx, cy, half) = (back.left + px(20), (back.top + back.bottom) / 2, px(6));
-        lines_with(
-            dc,
-            (px(3) / 2).max(1),
-            theme.text,
-            &[&[POINT { x: cx, y: cy - half }, POINT { x: cx - half, y: cy }, POINT { x: cx, y: cy + half }], &[POINT { x: cx - half, y: cy }, POINT { x: cx + half + px(1), y: cy }]],
-        );
+        paint_icon(dc, Icon::Back, back.left + px(20), (back.top + back.bottom) / 2, &px, theme.text);
         SelectObject(dc, state.fonts.title.into());
         gfx::text(dc, "Settings", &RECT { left: back.left + px(40), right: back.right, ..back }, theme.text, DT_LEFT);
         let mut rail_hits = Vec::new();
@@ -458,13 +390,12 @@ pub fn paint(state: &mut App, dc: HDC, client: RECT) {
         for (index, (name, _, icon)) in PAGES.iter().enumerate() {
             let item = RECT { left: rail.left + px(8), top: y, right: rail_right - px(8), bottom: y + px(34) };
             let chosen = index == current;
-            let fill = if chosen { theme.selection } else if hover == Some(Hit::Section(index)) { colours.rail.mix(theme.selection, 0.6) } else { colours.rail };
-            if fill != colours.rail {
-                gfx::round_rect(dc, &item, px(8), fill);
+            if chosen || hover == Some(Hit::Section(index)) {
+                gfx::round_rect(dc, &item, px(RADIUS), if chosen { theme.selection } else { theme.hover });
             }
             let ink = if chosen { theme.text } else { theme.secondary };
-            paint_icon(dc, *icon, item.left + px(20), (item.top + item.bottom) / 2, &px, ink, fill);
-            SelectObject(dc, if chosen { state.fonts.medium.into() } else { state.fonts.ui.into() });
+            paint_icon(dc, *icon, item.left + px(20), (item.top + item.bottom) / 2, &px, ink);
+            SelectObject(dc, if chosen { state.fonts.strong.into() } else { state.fonts.ui.into() });
             gfx::text(dc, name, &RECT { left: item.left + px(40), right: item.right - px(8), ..item }, ink, DT_LEFT);
             rail_hits.push(item);
             y += px(36);
@@ -488,18 +419,15 @@ pub fn paint(state: &mut App, dc: HDC, client: RECT) {
 fn ring(state: &App, dc: HDC, rect: &RECT, radius: i32) {
     let px = |v: i32| scale(v, state.dpi);
     let around = RECT { left: rect.left - px(8), top: rect.top + px(2), right: rect.right + px(8), bottom: rect.bottom - px(2) };
-    outline(dc, &around, radius, px(2), state.theme.accent);
+    super::frame(dc, &around, radius, state.theme.accent);
 }
 
 /// The version card at the top of General: the app's icon, its version and the update button.
 fn paint_card(state: &App, dc: HDC, card: &RECT, setting: &Setting, colours: &Colours, hovered: bool, focused: bool) -> RECT {
     let theme = state.theme;
     let px = |v: i32| scale(v, state.dpi);
-    gfx::round_rect(dc, card, px(10), colours.card);
-    super::frame(dc, card, px(10), theme.divider);
-    if focused {
-        outline(dc, card, px(10), px(2), theme.accent);
-    }
+    gfx::round_rect(dc, card, px(RADIUS + 4), colours.card);
+    super::frame(dc, card, px(RADIUS + 4), if focused { theme.accent } else { theme.divider });
     let middle = (card.top + card.bottom) / 2;
     let size = px(32);
     unsafe {
@@ -521,7 +449,7 @@ fn paint_words(state: &App, dc: HDC, words: &RECT, middle: i32, setting: &Settin
     let theme = state.theme;
     let px = |v: i32| scale(v, state.dpi);
     unsafe {
-        SelectObject(dc, state.fonts.medium.into());
+        SelectObject(dc, state.fonts.strong.into());
         if setting.detail.is_empty() {
             gfx::text(dc, &setting.title, words, theme.text, DT_LEFT | DT_END_ELLIPSIS);
         } else {
@@ -538,16 +466,15 @@ fn paint_button(state: &App, dc: HDC, edge: i32, middle: i32, control: &Control,
     let px = |v: i32| scale(v, state.dpi);
     let Control::Button(label, id, primary) = control else { return RECT::default() };
     unsafe {
-        SelectObject(dc, state.fonts.medium.into());
+        SelectObject(dc, state.fonts.strong.into());
         let width = gfx::text_width(dc, label) + px(28);
         let area = RECT { left: edge - width, top: middle - px(15), right: edge, bottom: middle + px(15) };
         if *primary && id.is_some() {
-            gfx::round_rect(dc, &area, px(8), if hovered { theme.accent.mix(theme.background, 0.15) } else { theme.accent });
+            gfx::round_rect(dc, &area, px(RADIUS), if hovered { theme.accent.mix(theme.background, 0.15) } else { theme.accent });
             gfx::text(dc, label, &area, theme.on_accent, DT_CENTER);
         } else {
-            let fill = if hovered && id.is_some() { colours.control.mix(theme.text, 0.06) } else { colours.control };
-            gfx::round_rect(dc, &area, px(8), fill);
-            super::frame(dc, &area, px(8), colours.edge);
+            let fill = if hovered && id.is_some() { theme.keycap_hover } else { colours.control };
+            gfx::edged_rect(dc, &area, px(RADIUS), fill, colours.edge);
             gfx::text(dc, label, &area, if id.is_some() { theme.text } else { theme.tertiary }, DT_CENTER);
         }
         area
@@ -559,7 +486,7 @@ fn paint_setting(state: &App, dc: HDC, row: &RECT, setting: &Setting, colours: &
     let theme = state.theme;
     let px = |v: i32| scale(v, state.dpi);
     if focused {
-        ring(state, dc, row, px(10));
+        ring(state, dc, row, px(RADIUS));
     }
     let row_hovered = hover.is_some_and(|h| matches!(h, Hit::Row(k) | Hit::Part(k, _) if k == setting.key)) && live(setting);
     let middle = (row.top + row.bottom) / 2;
@@ -589,11 +516,10 @@ fn paint_setting(state: &App, dc: HDC, row: &RECT, setting: &Setting, colours: &
                 let width = gfx::text_width(dc, value) + px(36);
                 let area = RECT { left: edge - width, top: middle - px(15), right: edge + px(6), bottom: middle + px(15) };
                 if row_hovered {
-                    gfx::round_rect(dc, &area, px(8), colours.control);
+                    gfx::round_rect(dc, &area, px(RADIUS), theme.hover);
                 }
                 gfx::text(dc, value, &RECT { left: area.left + px(10), right: area.right - px(26), ..area }, theme.text, DT_LEFT | DT_END_ELLIPSIS);
-                let (cx, half) = (area.right - px(16), px(4));
-                lines_with(dc, (px(3) / 2).max(1), theme.secondary, &[&[POINT { x: cx - half, y: middle - half / 2 }, POINT { x: cx, y: middle + half / 2 }, POINT { x: cx + half, y: middle - half / 2 }]]);
+                paint_icon(dc, Icon::Down, area.right - px(16), middle, &px, theme.secondary);
                 area
             }
             Control::Segmented(choices) => {
@@ -601,19 +527,15 @@ fn paint_setting(state: &App, dc: HDC, row: &RECT, setting: &Setting, colours: &
                 let widths: Vec<i32> = choices.iter().map(|(_, label, _)| gfx::text_width(dc, label) + px(26)).collect();
                 let total: i32 = widths.iter().sum::<i32>() + px(2) * (choices.len() as i32 + 1);
                 let well = RECT { left: edge - total, top: middle - px(16), right: edge, bottom: middle + px(16) };
-                gfx::round_rect(dc, &well, px(9), colours.well);
-                super::frame(dc, &well, px(9), colours.edge);
+                gfx::edged_rect(dc, &well, px(RADIUS + 2), colours.well, colours.edge);
                 let mut x = well.left + px(2);
                 for (index, ((_, label, on), width)) in choices.iter().zip(&widths).enumerate() {
                     let part = RECT { left: x, top: well.top + px(3), right: x + width, bottom: well.bottom - px(3) };
                     let pointed = hover == Some(Hit::Part(setting.key, index));
                     if *on {
-                        gfx::round_rect(dc, &part, px(7), colours.control);
-                        if !theme.dark {
-                            super::frame(dc, &part, px(7), colours.edge);
-                        }
+                        gfx::edged_rect(dc, &part, px(RADIUS - 2), colours.control, colours.edge);
                     }
-                    SelectObject(dc, if *on { state.fonts.medium.into() } else { state.fonts.ui.into() });
+                    SelectObject(dc, if *on { state.fonts.strong.into() } else { state.fonts.ui.into() });
                     gfx::text(dc, label, &part, if *on || pointed { theme.text } else { theme.secondary }, DT_CENTER);
                     parts.push(part);
                     x += width + px(2);
@@ -731,9 +653,14 @@ fn choose(state: &mut App, key: &'static str) {
         Control::Segmented(_) => step_part(state, key, true, true),
         Control::Choice(_, options) => {
             let Some(control) = control else { return };
-            let items: Vec<(String, bool)> = options.iter().map(|(_, label, current)| (label.clone(), *current)).collect();
-            if let Some(index) = crate::popup::choose(state.hwnd, control, &items, state.theme, state.fonts.ui, state.dpi) {
-                command(state, options[index].0);
+            // The choices, in a menu hung from the control's right edge.
+            let menu = Menu::new();
+            for (index, (_, label, current)) in options.iter().enumerate() {
+                menu.item(index + 1, label, *current);
+            }
+            let picked = menu.show(state.hwnd, control.right, control.bottom + state.px(4), Corner::TopRight);
+            if let Some((id, _, _)) = picked.checked_sub(1).and_then(|index| options.get(index)) {
+                command(state, *id);
             }
         }
     }

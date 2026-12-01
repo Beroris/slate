@@ -7,13 +7,16 @@
 
 mod app;
 mod clipboard;
+mod dialog;
+mod preview;
 mod doc;
 mod file_icon;
 mod files;
 mod gfx;
-mod popup;
+mod menu;
 mod saver;
 mod startup;
+mod text;
 mod theme;
 mod update;
 mod util;
