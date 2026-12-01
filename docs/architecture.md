@@ -1,8 +1,8 @@
 # How Slate is built
 
-Slate is a notes app and a plain-text editor in one window. It's Win32, GDI and the RichEdit control
-that ships with Windows, in one Rust process with no runtime beside it. This page is for whoever
-works on it next.
+Slate is a notes app and a plain-text editor in one window. It's Win32, GDI, DirectWrite and the
+RichEdit control that ships with Windows, in one Rust process with no runtime beside it. This page
+is for whoever works on it next.
 
 ## Where it came from
 
@@ -26,7 +26,7 @@ once, read-only (see "Importing from Orbit").
 ## Layout
 
 ```
-crates/slate-core    No Windows calls: Markdown, rich text, Vim, syntax colours, text files, settings
+crates/slate-core    No Windows calls: Markdown, rich text, Vim, syntax colours, text files, previews, settings
 crates/slate-data    The notes library (SQLite)
 platforms/windows    The app: windows, painting, files, the message loop
 ```
@@ -43,6 +43,7 @@ they are. The Windows layer is the only part that knows about RichEdit or GDI.
 | `vim_text` | Vim's modes, motions, operators, registers, counts, `.` and macros, on a plain buffer. |
 | `syntax` | A small hand-written scanner per language family (C-like, Python, shell, SQL, JSON, YAML, INI and TOML, XML and HTML, CSS, CSV, logs). It has no regex or grammar files, and lines over 4,000 characters stay plain. |
 | `text_file` | Reads bytes as text and writes it back: BOM sniffing, UTF-16 without a BOM, valid UTF-8, then Windows-1252. It remembers the encoding and line endings, flags mixed endings, binary-looking content and lossy reads, and refuses to write a character the encoding can't hold. |
+| `preview` | Turns a Markdown file into the page its preview shows, each block marked with the line of text it came from, and holds the policy that keeps that page from running anything. |
 | `settings` | One JSON file. Anything missing or broken falls back to its default. It also holds the session (open tabs, with hot-exit backups). |
 
 ### slate-data
@@ -64,15 +65,18 @@ nothing when the body hasn't changed.
 | --- | --- |
 | `main.rs` | Single instance: a named mutex, with `WM_COPYDATA` passing files to the running copy. `--quit` asks the running copy to save and close (for the installer). It also runs the message loop. |
 | `app/page.rs` | The settings page, painted in place of the window's contents while it's open: a rail of four pages (General, Editor, Windows, About) like the suite's other apps, and plain rows split by hairlines. |
-| `app.rs` | The main window. It paints the sidebar, tab strip, find bar and empty state with GDI into one buffer. Its child windows are only the text fields and the documents. It handles menus, shortcuts, the session, hot exit and changes on disk. |
+| `app.rs` | The main window. It paints the sidebar, tab strip, find bar and empty state into one buffer. Its child windows are only the text fields and the documents. It handles menus, shortcuts, the session, hot exit and changes on disk. |
 | `doc.rs` | One tab: a child window holding a RichEdit, a line-number gutter and a status bar. It's either a note or a file. |
 | `saver.rs` | Saves notes on their own thread, with their own SQLite connection, so typing never waits on the disk. Several queued saves of one note collapse to the newest. |
 | `update.rs` | New versions from GitHub releases: a daily look, a checked download, and Setup's update mode or a swapped portable exe (see "Updating"). |
-| `popup.rs` | Slate's own drop-down list: a rounded panel with Windows 11's border and shadow. Like a menu, it never takes the focus; it holds the mouse and runs its own message loop until something's chosen. |
+| `menu.rs` | Slate's own menus, submenus and drop-down lists: rounded panels that never take the focus, hold the mouse and run their own message loop until something's chosen. |
+| `dialog.rs` | Slate's own questions and messages, in place of Windows' message boxes, and silent. |
+| `preview.rs` | A Markdown or HTML file as it looks rendered, in a WebView2 that exists only while a preview is open (see "Previews"). |
+| `text.rs` | Draws the interface's text with DirectWrite, with Geist read from memory at any weight. GDI is the fallback. |
 | `file_icon.rs` | Which page icon (light or dark) text files get in File Explorer: the "Dark file icons" setting rewrites the file type's DefaultIcon. |
 | `startup.rs` | "Start Slate when I sign in": the Run-key value the installer's option writes too. |
 | `files.rs` | Safe writes (a temp file beside the target, then `ReplaceFileW`), the open and save dialogs, and dropped files. |
-| `gfx.rs`, `theme.rs` | Fonts (Geist built in, privately loaded), colours, and double-buffered painting. |
+| `gfx.rs`, `theme.rs` | Fonts (Geist built in, privately loaded), colours, smooth shapes and icons through GDI+, and double-buffered painting. |
 
 ## Decisions
 
@@ -119,10 +123,25 @@ setting.
 page in place of the window's contents, as Windows 11's own apps do, and Esc goes back. A rail
 holds its four pages, as in Orbit's settings. Each setting is a row with a line saying what it does,
 and changes apply and save at once, so there's no OK button. The theme is a segmented switch, the
-other choices open Slate's own list (`popup.rs`), and it all works from the keyboard (Tab and the
-arrow keys, Space and Enter, Ctrl+Tab for the next page). The ⋯ menu keeps the actions and quick switches (sidebar, distraction-free, wrap,
-line numbers, sort). Menus follow the dark theme through uxtheme's `SetPreferredAppMode`. The encoding, line-ending, language and indentation
-items in the status bar each open a small menu.
+other choices open a list (`menu.rs`), and it all works from the keyboard (Tab and the arrow keys,
+Space and Enter, Ctrl+Tab for the next page). The ⋯ menu keeps the actions and quick switches
+(preview, sidebar, distraction-free, wrap, line numbers, sort). The encoding, line-ending, language
+and indentation items in the status bar each open a small menu.
+
+**Its own menus and messages.** Every menu, list and question is drawn by Slate (`menu.rs`,
+`dialog.rs`), so they match the window in both themes and make no sound. A menu works as Windows'
+do: arrow keys, Enter, Esc, a letter to jump, and a click outside to close. In High Contrast, Slate
+steps aside and Windows' own menus are used. Slate's menus aren't announced by screen readers yet.
+
+**Previews.** Ctrl+Shift+V shows a Markdown or HTML file as it looks rendered, in place of the text
+or beside it, in the WebView2 that Windows 11 ships with. It's made when a preview opens and closed
+with the last one, so Slate without a preview is as light as before. The page comes from a made-up
+address that Slate answers itself, and is brought up to date once typing pauses. A Markdown page
+can't run anything: a content security policy allows only its text, styles, pictures and Slate's
+own font. An HTML file is shown as a browser would show it, scripts included. The text and its
+preview scroll together (a setting): Markdown by the line each block came from, HTML by how far
+through the page it is. The browser runs without its graphics process and with its network
+service folded in, which about halves its memory, to roughly 80 MB while a preview is open.
 
 ## Data
 

@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Controls::{
-    EM_CHARFROMPOS, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINEINDEX, EM_LINESCROLL, EM_POSFROMCHAR, EM_REPLACESEL, EM_SCROLLCARET, EM_SETRECT,
+    EM_CHARFROMPOS, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_GETRECT, EM_LINEINDEX, EM_LINESCROLL, EM_POSFROMCHAR, EM_REPLACESEL, EM_SCROLLCARET, EM_SETRECT,
     EM_UNDO, NMHDR, SetWindowTheme,
 };
 use windows::Win32::UI::Controls::Dialogs::{FR_DOWN, FR_MATCHCASE, FR_WHOLEWORD};
@@ -57,7 +57,7 @@ pub const WM_DOC_SAVE: u32 = WM_APP + 62;
 pub const WM_DOC_DROP: u32 = WM_APP + 63;
 const STATUS_DIP: i32 = 30;
 /// Lines longer than this are hard to read, so a wide window centres a column of prose.
-const MAX_PROSE_DIP: i32 = 760;
+const MAX_PROSE_DIP: i32 = 720;
 /// Bigger than this, a file isn't coloured, so typing stays instant.
 const COLOUR_LIMIT: usize = 4 * 1024 * 1024;
 /// Bigger than this, colours are worked out a moment after typing stops rather than at once.
@@ -153,6 +153,8 @@ struct Doc {
     styler: Styler,
     styling: bool,
     restyle_posted: bool,
+    /// How far down the text was scrolled when the main window was last told.
+    seen_scroll: i32,
     /// Lines whose colours are still to be put on, for long files coloured in the background.
     pending: Vec<bool>,
     pending_count: usize,
@@ -2069,6 +2071,17 @@ unsafe extern "system" fn edit_proc(edit: HWND, message: u32, wparam: WPARAM, lp
         };
         let original: WNDPROC = std::mem::transmute(state.original_edit_proc);
         match message {
+            WM_RBUTTONUP => {
+                text_menu(parent, crate::util::loword(lparam.0), crate::util::hiword(lparam.0));
+                return LRESULT(0);
+            }
+            // The menu key, or Shift+F10: the menu opens at the caret.
+            WM_CONTEXTMENU => {
+                let mut caret = POINT::default();
+                let _ = GetCaretPos(&mut caret);
+                text_menu(parent, caret.x, caret.y + scale(18, dpi(parent)));
+                return LRESULT(0);
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 stop_glide(parent);
                 if let Some(result) = key_down(parent, wparam.0 as u16, message == WM_SYSKEYDOWN) {
@@ -2255,6 +2268,114 @@ thread_local! {
     static GLIDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Set while the text is scrolled to match its preview, which the preview needn't hear back.
+    static FOLLOWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tells the main window the text has scrolled, so a preview of it can follow.
+fn note_scroll(hwnd: HWND) {
+    let Some(state) = doc_state(hwnd) else { return };
+    let y = scroll_pos(state.edit).y;
+    if y == state.seen_scroll {
+        return;
+    }
+    state.seen_scroll = y;
+    if !FOLLOWING.with(|cell| cell.get()) {
+        unsafe {
+            let _ = PostMessageW(Some(state.main), WM_DOC_STATE, WPARAM(hwnd.0 as usize), LPARAM(2));
+        }
+    }
+}
+
+/// How far down the view a unit of the text is drawn, in the control's own coordinates.
+fn y_of(edit: HWND, unit: i32) -> i32 {
+    let mut point = POINTL::default();
+    unsafe {
+        SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(&mut point as *mut _ as usize)), Some(LPARAM(unit as isize)));
+    }
+    point.y
+}
+
+/// The top of the area the text is drawn in.
+fn text_top(edit: HWND) -> i32 {
+    let mut area = RECT::default();
+    unsafe {
+        SendMessageW(edit, EM_GETRECT, None, Some(LPARAM(&mut area as *mut _ as isize)));
+    }
+    area.top
+}
+
+/// The furthest the text scrolls, in the units of its scroll bar.
+fn scroll_range(edit: HWND) -> (i32, i32) {
+    let mut info = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, ..Default::default() };
+    unsafe {
+        let _ = GetScrollInfo(edit, SB_VERT, &mut info);
+    }
+    (info.nPos, (info.nMax - info.nMin + 1 - info.nPage as i32).max(0))
+}
+
+/// Where the text is scrolled to: the line at the top of the view, counted from 0, with how
+/// much of it has gone past as its fraction; and how far through the whole text that is, from
+/// 0 to 1.
+pub fn scroll_place(hwnd: HWND) -> (f64, f64) {
+    let Some(state) = doc_state(hwnd) else { return (0.0, 0.0) };
+    let (at, most) = scroll_range(state.edit);
+    let through = if most > 0 { (at as f64 / most as f64).clamp(0.0, 1.0) } else { 0.0 };
+    let Some(tom) = state.tom.as_ref() else { return (0.0, through) };
+    unsafe {
+        let first = SendMessageW(state.edit, EM_GETFIRSTVISIBLELINE, None, None).0;
+        let unit = SendMessageW(state.edit, EM_LINEINDEX, Some(WPARAM(first as usize)), None).0 as i32;
+        let (line, start) = paragraph_of(tom, unit.max(0));
+        // A wrapped line takes several rows: how far down it the top of the view has got.
+        let mut part = 0.0;
+        if let Ok(range) = tom.Range(start, start) {
+            if range.Move(tomParagraph.0, 1).unwrap_or(0) > 0 {
+                let (from, to) = (y_of(state.edit, start), y_of(state.edit, range.GetStart().unwrap_or(start)));
+                if to > from {
+                    part = ((text_top(state.edit) - from) as f64 / (to - from) as f64).clamp(0.0, 0.999);
+                }
+            }
+        }
+        (line as f64 + part, through)
+    }
+}
+
+/// Scrolls the text to where its preview is: to a line, counted from 0 with a fraction for part
+/// of the way down it, or with no line to go by, to a fraction of the whole text.
+pub fn scroll_to(hwnd: HWND, line: Option<f64>, through: f64) {
+    let Some(state) = doc_state(hwnd) else { return };
+    let mut point = scroll_pos(state.edit);
+    match line {
+        Some(line) => {
+            let Some(tom) = state.tom.as_ref() else { return };
+            let whole = line.max(0.0).floor();
+            unsafe {
+                let Ok(range) = tom.Range(0, 0) else { return };
+                let _ = range.Move(tomParagraph.0, whole.min(i32::MAX as f64) as i32);
+                let from = y_of(state.edit, range.GetStart().unwrap_or(0));
+                let to = if range.Move(tomParagraph.0, 1).unwrap_or(0) > 0 { y_of(state.edit, range.GetStart().unwrap_or(0)) } else { from };
+                let want = from as f64 + (line - whole).clamp(0.0, 1.0) * (to - from).max(0) as f64;
+                point.y = (point.y as f64 + want - text_top(state.edit) as f64).round().max(0.0) as i32;
+            }
+        }
+        None => {
+            let (at, most) = scroll_range(state.edit);
+            // The scroll bar counts in pixels, as the scroll position does.
+            point.y += (through.clamp(0.0, 1.0) * most as f64).round() as i32 - at;
+            point.y = point.y.max(0);
+        }
+    }
+    stop_glide(hwnd);
+    FOLLOWING.with(|cell| cell.set(true));
+    unsafe {
+        SendMessageW(state.edit, EM_SETSCROLLPOS, None, Some(LPARAM(&mut point as *mut _ as isize)));
+    }
+    refresh_gutter(hwnd);
+    FOLLOWING.with(|cell| cell.set(false));
+    style_visible(hwnd);
+}
+
 /// Ends a glide where it is, for a key, a click or the scroll bar taking over.
 fn stop_glide(hwnd: HWND) {
     if GLIDING.with(|cell| cell.get()) {
@@ -2392,6 +2513,8 @@ fn gutter_width(hwnd: HWND) -> i32 {
 }
 
 fn refresh_gutter(hwnd: HWND) {
+    // Everything that scrolls the text comes through here.
+    note_scroll(hwnd);
     let width = gutter_width(hwnd);
     if width == 0 {
         return;
@@ -2552,7 +2675,6 @@ unsafe fn paint_status(state: &mut Doc, dc: HDC, rect: RECT, px: impl Fn(i32) ->
             (Kind::File { .. }, _) if state.facts.mixed_endings => ("Mixed line endings".to_string(), theme.tertiary),
             _ => (String::new(), theme.tertiary),
         };
-        gfx::text(dc, &message, &RECT { left, right: rect.right - px(300), ..rect }, color, DT_LEFT | DT_END_ELLIPSIS);
         // Right: where the caret is, then what the file is.
         let (line, column) = caret_place(state);
         let mut items: Vec<(String, Option<StatusItem>)> = Vec::new();
@@ -2580,12 +2702,20 @@ unsafe fn paint_status(state: &mut Doc, dc: HDC, rect: RECT, px: impl Fn(i32) ->
         let mut right = rect.right - side;
         for (label, item) in items.iter().rev() {
             let width = gfx::text_width(dc, label);
+            if right - width < left {
+                // A narrow window: what's nearest the edge matters most.
+                break;
+            }
             let area = RECT { left: right - width, right, ..rect };
             gfx::text(dc, label, &area, if item.is_some() { theme.secondary } else { theme.tertiary }, DT_RIGHT);
             if let Some(item) = item {
                 state.status_hits.push((RECT { left: area.left - px(6), right: area.right + px(6), ..area }, *item));
             }
             right -= width + gap;
+        }
+        // The message has what's left over, and is cut short rather than drawn over.
+        if right - left > px(48) {
+            gfx::text(dc, &message, &RECT { left, right, ..rect }, color, DT_LEFT | DT_END_ELLIPSIS);
         }
         SelectObject(dc, previous);
     }
@@ -2607,43 +2737,69 @@ fn layout(hwnd: HWND) {
     let dpi = dpi(hwnd);
     let scroll_bar = scale(18, dpi);
     let room = width - scroll_bar;
-    let margin = if state.prose { scale(28, dpi).max((room - scale(MAX_PROSE_DIP, dpi)) / 2) } else { scale(if gutter > 0 { 4 } else { 14 }, dpi) };
-    let area = RECT { left: margin, top: scale(if state.prose { 20 } else { 8 }, dpi), right: (room - if state.prose { margin } else { 0 }).max(margin + 1), bottom: height };
+    // Notion-like air: a narrow centred column for prose, a little room after the line numbers for code.
+    let margin = if state.prose { scale(40, dpi).max((room - scale(MAX_PROSE_DIP, dpi)) / 2) } else { scale(if gutter > 0 { 12 } else { 16 }, dpi) };
+    let area = RECT { left: margin, top: scale(if state.prose { 36 } else { 12 }, dpi), right: (room - if state.prose { margin } else { 0 }).max(margin + 1), bottom: height };
     unsafe {
         SendMessageW(state.edit, EM_SETRECT, Some(WPARAM(0)), Some(LPARAM(&area as *const RECT as isize)));
+        // The margins too: the control leaves what was drawn there when the text moves in.
+        let _ = InvalidateRect(Some(state.edit), None, true);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
+/// The text's right-click menu, at a point in the editor.
+fn text_menu(hwnd: HWND, x: i32, y: i32) {
+    let Some(state) = doc_state(hwnd) else { return };
+    let edit = state.edit;
+    let mut range = CHARRANGE::default();
+    unsafe {
+        SendMessageW(edit, EM_EXGETSEL, None, Some(LPARAM(&mut range as *mut _ as isize)));
+    }
+    let menu = crate::menu::Menu::new();
+    if range.cpMin != range.cpMax {
+        menu.item(1, "Cut\tCtrl+X", false).item(2, "Copy\tCtrl+C", false);
+    } else {
+        menu.disabled(1, "Cut\tCtrl+X").disabled(2, "Copy\tCtrl+C");
+    }
+    menu.item(3, "Paste\tCtrl+V", false).separator().item(4, "Select all\tCtrl+A", false);
+    let chosen = menu.show(edit, x, y, crate::menu::Corner::TopLeft);
+    drop(menu);
+    let Some(state) = doc_state(hwnd) else { return };
+    match chosen {
+        1 => copy(state, true),
+        2 => copy(state, false),
+        3 if state.formatted => paste_formatted(hwnd),
+        3 => paste(state.edit),
+        4 => unsafe {
+            let all = CHARRANGE { cpMin: 0, cpMax: -1 };
+            SendMessageW(state.edit, EM_EXSETSEL, None, Some(LPARAM(&all as *const _ as isize)));
+        },
+        _ => return,
+    }
+    refresh_status(hwnd);
+}
+
 fn status_click(hwnd: HWND, x: i32, y: i32) {
     let Some(state) = doc_state(hwnd) else { return };
-    let Some(item) = state.status_hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, i)| *i) else { return };
-    let menu = unsafe { CreatePopupMenu() }.unwrap_or_default();
+    let Some((place, item)) = state.status_hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).copied() else { return };
+    let menu = crate::menu::Menu::new();
     let add = |id: usize, label: &str, checked: bool| {
-        let text = wide(label);
-        unsafe {
-            let _ = AppendMenuW(menu, if checked { MF_CHECKED } else { MF_UNCHECKED }, id, PCWSTR(text.as_ptr()));
-        }
+        menu.item(id, label, checked);
     };
-    let separator = || unsafe {
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let separator = || {
+        menu.separator();
     };
     match item {
         StatusItem::Encoding => {
-            add(0, "Reopen with encoding", false);
-            unsafe {
-                let _ = EnableMenuItem(menu, 0, MF_BYCOMMAND | MF_GRAYED);
-            }
+            menu.heading("Reopen with encoding");
             for (index, encoding) in Encoding::ALL.iter().enumerate() {
-                add(100 + index, &format!("    {}", encoding.name()), false);
+                add(100 + index, encoding.name(), false);
             }
             separator();
-            add(1, "Save with encoding", false);
-            unsafe {
-                let _ = EnableMenuItem(menu, 1, MF_BYCOMMAND | MF_GRAYED);
-            }
+            menu.heading("Save with encoding");
             for (index, encoding) in Encoding::ALL.iter().enumerate() {
-                add(200 + index, &format!("    {}", encoding.name()), *encoding == state.facts.encoding);
+                add(200 + index, encoding.name(), *encoding == state.facts.encoding);
             }
         }
         StatusItem::LineEnding => {
@@ -2670,14 +2826,9 @@ fn status_click(hwnd: HWND, x: i32, y: i32) {
             }
         }
     }
-    let mut point = POINT { x, y };
-    let chosen = unsafe {
-        let _ = ClientToScreen(hwnd, &mut point);
-        TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTALIGN | TPM_NONOTIFY, point.x, point.y, Some(0), hwnd, None).0 as usize
-    };
-    unsafe {
-        let _ = DestroyMenu(menu);
-    }
+    // Above the status bar, under the item that was clicked.
+    let chosen = menu.show(hwnd, place.right, place.top - scale(4, dpi(hwnd)), crate::menu::Corner::BottomRight);
+    drop(menu);
     let Some(state) = doc_state(hwnd) else { return };
     match chosen {
         100..=199 => {
@@ -2748,17 +2899,13 @@ fn set_language(hwnd: HWND, language: Language) {
 fn reopen_with(hwnd: HWND, encoding: Encoding) {
     let Some(state) = doc_state(hwnd) else { return };
     let Kind::File { path: Some(path) } = state.kind.clone() else { return };
-    if state.dirty && !confirm(hwnd, "Reopen this file with another encoding? Your unsaved changes will be lost.") {
+    let question = "Reopen this file with another encoding?\n\nYour unsaved changes will be lost.";
+    if state.dirty && !crate::dialog::confirm(hwnd, question, "Reopen", "Cancel", true) {
         return;
     }
     let Ok(bytes) = std::fs::read(&path) else { return };
     let decoded = text_file::decode_as(&bytes, encoding);
     load_file(hwnd, decoded, file_stamp(&path));
-}
-
-fn confirm(hwnd: HWND, question: &str) -> bool {
-    let text = wide(question);
-    unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Slate"), MB_OKCANCEL | MB_ICONWARNING) == IDOK }
 }
 
 unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2957,7 +3104,7 @@ fn set_default_format(state: &Doc) {
     format.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
     format.Base.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_BACKCOLOR;
     format.Base.dwEffects = CFE_AUTOBACKCOLOR;
-    format.Base.crTextColor = state.theme.text.colorref();
+    format.Base.crTextColor = state.theme.body_text.colorref();
     format.Base.yHeight = (state.text_size() * 15.0) as i32;
     for (slot, unit) in format.Base.szFaceName.iter_mut().zip(face.encode_utf16().take(31)) {
         *slot = unit;
@@ -3138,6 +3285,7 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
             styler: Styler::default(),
             styling: false,
             restyle_posted: false,
+            seen_scroll: 0,
             glide: None,
             pending: Vec::new(),
             pending_count: 0,
@@ -3352,7 +3500,10 @@ pub fn set_caret(hwnd: HWND, unit: u32) {
 pub fn set_theme(hwnd: HWND, theme: Theme) {
     let Some(state) = doc_state(hwnd) else { return };
     state.theme = theme;
+    // New colours aren't an edit: the file is no more unsaved than it was.
+    state.styling = true;
     set_default_format(state);
+    state.styling = false;
     state.styler.clear();
     state.pending.clear();
     restyle(hwnd, true);
