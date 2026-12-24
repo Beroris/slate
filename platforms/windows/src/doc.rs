@@ -3863,12 +3863,17 @@ mod tests {
 
     /// A document with a real text control in it, in a window nobody sees.
     fn open(kind: Kind, content: Content) -> (HWND, crate::saver::Saver) {
+        let dir = std::env::temp_dir().join(format!("slate-doc-{}", std::process::id()));
+        open_with(kind, content, &dir.join("missing"))
+    }
+
+    /// The same, with its notes in `dir`.
+    fn open_with(kind: Kind, content: Content, dir: &std::path::Path) -> (HWND, crate::saver::Saver) {
         use slate_core::settings::ThemeChoice;
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), w!(""), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap();
-            let dir = std::env::temp_dir().join(format!("slate-doc-{}", std::process::id()));
-            let saver = crate::saver::Saver::start(dir.join("missing").join("slate.db"), dir.join("backups"), crate::util::SendHwnd::new(HWND::default()));
+            let saver = crate::saver::Saver::start(dir.join("slate.db"), dir.join("backups"), crate::util::SendHwnd::new(HWND::default()));
             let context = Context { main: parent, saver: saver.queue.clone(), theme: Theme::pick(ThemeChoice::Light), settings: Settings::default() };
             (create(parent, &context, kind, content).unwrap(), saver)
         }
@@ -3897,6 +3902,44 @@ mod tests {
         assert_eq!(content(doc), FORMATTED, "after undo");
         assert!(!is_dirty(doc), "a new look isn't an edit");
         saver.finish();
+    }
+
+    #[test]
+    fn formatting_survives_a_new_look_a_save_and_reopening() {
+        use slate_core::settings::ThemeChoice;
+        let larger = Settings { note_text_size: 22, ..Settings::default() };
+        let changes: [(&str, &dyn Fn(HWND)); 3] = [
+            ("theme", &|doc| set_theme(doc, Theme::pick(ThemeChoice::Dark))),
+            ("text size", &|doc| apply_settings(doc, &larger)),
+            ("screen scale", &dpi_changed),
+        ];
+        for (what, change) in changes {
+            let dir = std::env::temp_dir().join(format!("slate-look-{}-{}", std::process::id(), what.replace(' ', "-")));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = slate_data::Store::open(&dir.join("slate.db")).unwrap();
+            let id = store.create_note(FORMATTED, None).unwrap();
+            let (doc, mut saver) = open_with(Kind::Note { id }, Content::Note(FORMATTED), &dir);
+            change(doc);
+            // An edit, so there's something to save: a letter at the end of the title.
+            let edit = edit_of(doc).unwrap();
+            set_sel(edit, 7, 7);
+            unsafe {
+                SendMessageW(edit, WM_CHAR, Some(WPARAM('s' as usize)), Some(LPARAM(1)));
+            }
+            assert!(is_dirty(doc), "{what}: typing is an edit");
+            flush_note(doc);
+            saver.catch_up();
+            let expected = FORMATTED.replace("A title", "A titles");
+            let saved = store.note_body(id).unwrap().unwrap();
+            assert_eq!(saved, expected, "{what}: as saved");
+            saver.finish();
+            let (again, mut saver) = open_with(Kind::Note { id }, Content::Note(&saved), &dir);
+            assert_eq!(content(again), expected, "{what}: as reopened");
+            saver.finish();
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
