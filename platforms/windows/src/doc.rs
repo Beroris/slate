@@ -3493,9 +3493,11 @@ pub fn save_file(hwnd: HWND, path: Option<&str>) -> Result<(), SaveError> {
     };
     let text = read_text(state.edit);
     let bytes = text_file::encode(&text, state.facts.encoding, state.facts.line_ending).map_err(|e| SaveError::Unencodable { character: e.character, line: e.line })?;
+    let before = file_stamp(&target);
     if let Err(error) = crate::files::write_replacing(&target, &bytes) {
         // Putting the old text back changes the file's time, which isn't another program's doing.
-        if matches!(&state.kind, Kind::File { path: Some(own) } if *own == target) && state.facts.stamp.is_some() {
+        let own = matches!(&state.kind, Kind::File { path: Some(own) } if *own == target);
+        if error.touched && own && before.is_some() && before == state.facts.stamp {
             state.facts.stamp = file_stamp(&target);
         }
         return Err(SaveError::Io(error.to_string()));

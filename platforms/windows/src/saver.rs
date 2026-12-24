@@ -69,7 +69,11 @@ impl Notes {
     fn keep(&mut self, backups: &Path, id: i64) -> bool {
         let Some(note) = self.waiting.get(&id) else { return true };
         if note.body.trim().is_empty() {
-            return true;
+            // There's no text to bring back next time, but the note isn't cleared either.
+            if let Some(kept) = self.kept.remove(&id) {
+                crate::util::discard_backup(&kept.path);
+            }
+            return false;
         }
         if self.kept.get(&id).and_then(|kept| kept.body.as_ref()).is_some_and(|body| Arc::ptr_eq(body, &note.body)) {
             return true;
@@ -96,7 +100,7 @@ impl Notes {
         self.waiting.remove(&id);
         if saved {
             if let Some(kept) = self.kept.remove(&id) {
-                crate::util::remove_or_empty(&kept.path);
+                crate::util::discard_backup(&kept.path);
             }
         }
     }
@@ -206,8 +210,13 @@ fn run(database: &Path, backups: &Path, main: SendHwnd, notes: &Shared, rx: &Rec
                 if found.is_some() {
                     break;
                 }
-                // The database may be stuck for a long time, so the text goes in a file first.
-                lock(notes).keep(backups, id);
+                // The database may be stuck for a long time, so everything waiting goes in files.
+                let mut held = lock(notes);
+                let waiting: Vec<i64> = held.waiting.keys().copied().collect();
+                for id in waiting {
+                    held.keep(backups, id);
+                }
+                drop(held);
                 std::thread::sleep(Duration::from_millis(50 << attempt));
             }
             let saved = match found {
@@ -334,6 +343,34 @@ mod tests {
         assert_eq!(store.note_body(id).unwrap().as_deref(), Some("newer"));
         assert!(saver.queue.waiting(id).is_none());
         assert!(!file.exists(), "the file goes once the note is saved");
+        saver.finish();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_waiting_note_is_in_a_file_after_the_first_failure() {
+        let dir = folder("several");
+        let database = dir.join("slate.db");
+        let store = Store::open(&database).unwrap();
+        let ids: Vec<i64> = (0..3).map(|_| store.create_note("old", None).unwrap()).collect();
+        let holder = store.hold_for_test();
+        let mut saver = Saver::start(database.clone(), dir.join("backups"), nobody());
+        for &id in &ids {
+            saver.queue.save(id, format!("new {id}"), nobody());
+        }
+        // One note's first try takes the three seconds the database is given to answer.
+        std::thread::sleep(Duration::from_millis(4500));
+        for &id in &ids {
+            assert_eq!(std::fs::read_to_string(dir.join(format!("backups/note-{id}-0.txt"))).unwrap(), format!("new {id}"));
+        }
+        // A cleared note has no text for a file, so closing would undo the clearing.
+        saver.queue.save(ids[0], String::new(), nobody());
+        assert!(!saver.settle(Duration::from_millis(400)));
+        assert!(!dir.join(format!("backups/note-{}-0.txt", ids[0])).exists());
+        drop(holder);
+        assert!(saver.settle(LONG));
+        assert_eq!(store.note_body(ids[0]).unwrap().as_deref(), Some(""));
         saver.finish();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

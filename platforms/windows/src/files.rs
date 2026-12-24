@@ -14,13 +14,33 @@ use windows::core::PCWSTR;
 /// that stops partway, leaves the old file whole. The swap keeps the old file's attributes and
 /// permissions. Only where no file can be made beside it, or the swap is refused, such as in a
 /// folder that can't be written to or on some network drives, is the file itself written over.
-pub fn write_replacing(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_replacing(path: &str, bytes: &[u8]) -> Result<(), NotWritten> {
     let mut target = PathBuf::from(path);
     // A link stays a link: the file it leads to is the one replaced.
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_symlink()) {
         target = std::fs::canonicalize(&target)?;
     }
     replace(&target, bytes, &Steps { make: &make_beside, write: &|file, bytes| file.write_all(bytes), swap: &swap_in })
+}
+
+/// Why a file wasn't written.
+#[derive(Debug)]
+pub struct NotWritten {
+    error: Error,
+    /// The file itself was written to, so its time changed even if its old text is back.
+    pub touched: bool,
+}
+
+impl From<Error> for NotWritten {
+    fn from(error: Error) -> NotWritten {
+        NotWritten { error, touched: false }
+    }
+}
+
+impl std::fmt::Display for NotWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
 }
 
 /// The steps that can fail, so tests can make them.
@@ -32,7 +52,9 @@ struct Steps<'a> {
 
 /// How writing over a file in place went wrong.
 enum Failure {
-    /// The file still has its old text.
+    /// The file couldn't be opened, so nothing happened to it.
+    Untouched(std::io::Error),
+    /// The file was written to, and has its old text back.
     Kept(std::io::Error),
     /// The old text couldn't be put back.
     Damaged(std::io::Error),
@@ -40,18 +62,21 @@ enum Failure {
     Missing(std::io::Error),
 }
 
-fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
+fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> Result<(), NotWritten> {
     let Ok((mut file, temp)) = (steps.make)(target) else {
         return write_over(target, bytes, steps).map_err(|failure| match failure {
-            Failure::Kept(error) | Failure::Missing(error) => error,
-            Failure::Damaged(error) => Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this tab open and save it somewhere else.")),
+            Failure::Untouched(error) | Failure::Missing(error) => error.into(),
+            Failure::Kept(error) => NotWritten { error, touched: true },
+            Failure::Damaged(error) => {
+                NotWritten { error: Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this tab open and save it somewhere else.")), touched: true }
+            }
         });
     };
     // A full disk, most often. Writing over the file itself would then lose the old text too.
     if let Err(error) = (steps.write)(&mut file, bytes).and_then(|()| flush(&file)) {
         drop(file);
         let _ = std::fs::remove_file(&temp);
-        return Err(error);
+        return Err(error.into());
     }
     drop(file);
     if (steps.swap)(target, &temp) {
@@ -62,7 +87,7 @@ fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
     let kept = |error: Error| Error::new(error.kind(), format!("{error}\n\nThe new text is in {}", plain_path(&temp.to_string_lossy())));
     if matches!(target.try_exists(), Ok(false)) {
         // The swap took the old file away and stopped there. The new one is whole: it goes in.
-        return std::fs::rename(&temp, target).map_err(kept);
+        return std::fs::rename(&temp, target).map_err(|error| kept(error).into());
     }
     match write_over(target, bytes, steps) {
         Ok(()) => {
@@ -70,11 +95,16 @@ fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
             Ok(())
         }
         // Looked at again: a network drive may have gone, and the file with it.
+        Err(Failure::Untouched(error)) if matches!(target.try_exists(), Ok(true)) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error.into())
+        }
         Err(Failure::Kept(error)) if matches!(target.try_exists(), Ok(true)) => {
             let _ = std::fs::remove_file(&temp);
-            Err(error)
+            Err(NotWritten { error, touched: true })
         }
-        Err(Failure::Kept(error) | Failure::Damaged(error) | Failure::Missing(error)) => Err(kept(error)),
+        Err(Failure::Untouched(error) | Failure::Missing(error)) => Err(kept(error).into()),
+        Err(Failure::Kept(error) | Failure::Damaged(error)) => Err(NotWritten { error: kept(error), touched: true }),
     }
 }
 
@@ -116,8 +146,8 @@ fn write_over(target: &Path, bytes: &[u8], steps: &Steps) -> Result<(), Failure>
             Failure::Missing(error)
         });
     }
-    let old = std::fs::read(target).map_err(Failure::Kept)?;
-    let mut file = OpenOptions::new().write(true).open(target).map_err(Failure::Kept)?;
+    let old = std::fs::read(target).map_err(Failure::Untouched)?;
+    let mut file = OpenOptions::new().write(true).open(target).map_err(Failure::Untouched)?;
     put(&mut file, old.len(), bytes, steps).map_err(|error| match put(&mut file, bytes.len().max(old.len()), &old, steps) {
         Ok(()) => Failure::Kept(error),
         Err(_) => Failure::Damaged(error),

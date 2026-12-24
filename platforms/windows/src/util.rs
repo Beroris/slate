@@ -109,11 +109,25 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Removes a backup. One that can't be removed is emptied, so its text doesn't come back.
-pub fn remove_or_empty(path: &Path) {
+/// What a backup holds once it's done with. An empty one means something else: that the owner
+/// cleared the text.
+const DISCARDED: &str = "\0";
+
+/// Removes a backup. One that can't be removed is marked instead, so its text doesn't come back.
+pub fn discard_backup(path: &Path) {
     if std::fs::remove_file(path).is_err() && path.exists() {
-        let _ = std::fs::write(path, "");
+        let _ = std::fs::write(path, DISCARDED);
     }
+}
+
+/// A backup's text, unless it was discarded.
+pub fn read_backup(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if text == DISCARDED {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(text)
 }
 
 /// Waits until a file's content is on the disk. Some network and virtual drives have no way to

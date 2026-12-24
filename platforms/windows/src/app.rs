@@ -1454,18 +1454,8 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
     }
     // Changed by another program since it was read: that's asked about first.
     if !save_as && doc::file_path(tab).is_some() {
-        match check_disk(state, tab) {
-            Looked::Kept => {}
-            // There's nothing left to save.
-            Looked::Reloaded => return true,
-            Looked::Cancelled => return false,
-            Looked::Unreadable => {
-                tell(state.hwnd, "The file wasn't saved.\n\nAnother program changed it, and it can't be read just now. Try again, or use Save as.");
-                return false;
-            }
-        }
-        if !state.tabs.contains(&tab) {
-            return false;
+        if let Some(done) = settle_disk(state, tab) {
+            return done;
         }
     }
     let mut path = if save_as || doc::file_path(tab).is_none() {
@@ -1498,12 +1488,33 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
                 if !crate::dialog::confirm(state.hwnd, &question, "Save as UTF-8", "Cancel", false) {
                     return false;
                 }
+                // It may have changed while the question was up.
+                if path.is_none() {
+                    if let Some(done) = settle_disk(state, tab) {
+                        return done;
+                    }
+                }
                 doc::set_encoding(tab, Encoding::Utf8);
             }
             Err(SaveError::Io(error)) => {
                 tell(state.hwnd, &format!("Couldn't save the file.\n\n{error}"));
                 return false;
             }
+        }
+    }
+}
+
+/// Looks at a tab's file before saving over it. Returns nothing if saving can go ahead, or
+/// whether the tab counts as saved if it can't.
+fn settle_disk(state: &mut App, tab: HWND) -> Option<bool> {
+    match check_disk(state, tab) {
+        Looked::Kept => (!state.tabs.contains(&tab)).then_some(false),
+        // There's nothing left to save.
+        Looked::Reloaded => Some(true),
+        Looked::Cancelled => Some(false),
+        Looked::Unreadable => {
+            tell(state.hwnd, "The file wasn't saved.\n\nAnother program changed it, and it can't be read just now. Try again, or use Save as.");
+            Some(false)
         }
     }
 }
@@ -1736,7 +1747,7 @@ fn back_up(state: &mut App) -> bool {
 
 fn forget_backup(state: &mut App, tab: HWND) {
     if let Some((_, name)) = state.backups.remove(&(tab.0 as isize)) {
-        util::remove_or_empty(&state.backups_dir().join(name));
+        util::discard_backup(&state.backups_dir().join(name));
     }
 }
 
@@ -1784,8 +1795,9 @@ fn finish(state: &mut App) {
     for &tab in &state.tabs {
         let Some(id) = doc::note_id(tab).filter(|id| state.fresh.contains(id)) else { continue };
         if doc::content(tab).trim().is_empty() {
-            if let Some(store) = state.store.as_ref() {
-                let _ = store.delete_if_empty(id);
+            // A database that's busy would keep Slate waiting for each of them.
+            if state.store.as_ref().is_none_or(|store| store.delete_if_empty(id).is_err()) {
+                return;
             }
         }
     }
@@ -1799,7 +1811,7 @@ fn restore_session(state: &mut App) {
         let tab = match entry {
             SessionTab::Note { id, caret } => open_note(state, *id).map(|t| (t, *caret)),
             SessionTab::File { path, caret, backup, stamp } => {
-                let saved = backup.as_ref().and_then(|name| std::fs::read_to_string(dir.join(name)).ok().map(|text| (name.clone(), text)));
+                let saved = backup.as_ref().and_then(|name| util::read_backup(&dir.join(name)).map(|text| (name.clone(), text)));
                 let tab = open_path(state, path, true).or_else(|| {
                     // The file's gone, but its unsaved text isn't.
                     saved.as_ref()?;
@@ -1817,7 +1829,7 @@ fn restore_session(state: &mut App) {
                 tab.map(|t| (t, *caret))
             }
             SessionTab::Draft { backup, caret, .. } => {
-                let Ok(text) = std::fs::read_to_string(dir.join(backup)) else { continue };
+                let Some(text) = util::read_backup(&dir.join(backup)) else { continue };
                 let tab = new_file(state);
                 if let Some(tab) = tab {
                     doc::restore_unsaved(tab, &text);
@@ -1849,7 +1861,7 @@ fn rescue_backups(state: &mut App) {
         if !name.ends_with(".txt") || state.backups.values().any(|(_, known)| *known == name) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let Some(text) = util::read_backup(&entry.path()) else { continue };
         if text.is_empty() {
             let _ = std::fs::remove_file(entry.path());
             continue;
@@ -1859,10 +1871,15 @@ fn rescue_backups(state: &mut App) {
             let note = state.store.as_ref().and_then(|store| {
                 // The save may have worked just before Slate was stopped.
                 let saved = id.is_some_and(|id| store.note_body(id).is_ok_and(|body| body.as_deref() == Some(text.as_str())));
-                if saved { Some(None) } else { store.create_note(&text, None).ok().map(Some) }
+                if saved {
+                    return Some(None);
+                }
+                // On the disk before the file goes, or a power cut could take both.
+                store.flush_every_save().ok()?;
+                store.create_note(&text, None).ok().map(Some)
             });
             if let Some(made) = note {
-                util::remove_or_empty(&entry.path());
+                util::discard_backup(&entry.path());
                 if let Some(id) = made {
                     open_note(state, id);
                     refresh_notes(state);
