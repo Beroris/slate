@@ -179,7 +179,29 @@ process's working set about 1.5–6 s after launch.
 | Open a 20 MB log (not coloured) | 1.1 s, 75 MB working set |
 | `slate.exe`, release | 3.0 MB (SQLite and Geist included) |
 
-Not measured yet: typing latency in very large files, files over 100 MB, and long sessions.
+1.2.0 against 1.2.1-trial.1, in the Windows 11 test VM on 2026-12-24. Other VMs were busy, so read
+these as rough. Where there are two figures, they are two rounds of the same test. "1.2.0" is its code
+with the timing points added.
+
+| What | 1.2.0 | 1.2.1-trial.1 |
+| --- | --- | --- |
+| Restyle after a key in a 3000-line note, median | 22.1, 22.8 ms | 4.0, 2.8 ms |
+| The same, slowest key | 31.3, 42.9 ms | 5.1, 4.3 ms |
+| Processor time per key in that note | 26.8, 29.2 ms | 7.7, 5.4 ms |
+| Start to ready with a short note, median of 12 | 203 ms | 203 ms |
+| Start to ready with that long note, median of 12 | 826 ms | 842 ms |
+| Search 2000 notes, per letter | 72, 72 ms | 94, 80 ms |
+| Open a 2 MB Rust file | 1082, 921 ms | 426, 401 ms |
+| Open a 20 MB log | 3.1, 2.2 s | 2.2, 2.3 s |
+| Settings file writes in 45 s, left alone | 3 | 1 |
+| `slate.exe`, release | 4.07 MB | 4.30 MB |
+
+The starts alternated between the two versions, so the 16 ms on the long note is within the noise. An
+earlier run, disturbed by a memory test on the same PC, had the 2 MB file at 535 and 375 ms before
+and 428 and 659 ms after, so that gain is not certain. The same run had search at 93 and 84 ms before
+and 76 and 96 ms after, so search is no faster and may be slightly slower.
+
+Not measured yet: typing latency in files over 2 MB, files over 100 MB, and long sessions.
 
 ## Known gaps
 
