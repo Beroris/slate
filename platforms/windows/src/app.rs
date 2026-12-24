@@ -9,7 +9,7 @@ use crate::gfx::{self, Rgb};
 use crate::menu::{Corner, Menu};
 use crate::saver::{Saver, WM_NOTES_CHANGED};
 use crate::theme::Theme;
-use crate::util::{self, SendHwnd, key_held, scale, wide};
+use crate::util::{self, SendHwnd, WM_MOUSELEAVE, key_held, scale, track_leave, wide};
 use crate::{file_icon, preview, startup, update};
 use slate_core::settings::{NoteSort, Session, SessionTab, Settings, ThemeChoice, WindowPlace};
 use slate_core::syntax::Language;
@@ -25,7 +25,6 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL};
-const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP, ShellExecuteW};
@@ -171,6 +170,12 @@ struct App {
     /// The button, or tab close cross, under the pointer.
     hover_hot: (Option<usize>, Option<usize>),
     buttons: Vec<(RECT, Button)>,
+    /// The button the mouse went down on, until it comes up.
+    pressed: Option<Button>,
+    /// The pointer is over the notes list, which shows how far down it is.
+    over_list: bool,
+    /// Dragging the list's thumb: how far down the thumb it was taken hold of.
+    thumb_grab: Option<i32>,
     bar: Option<Bar>,
     bar_edit: HWND,
     replace_edit: HWND,
@@ -429,8 +434,13 @@ fn build_rows(state: &mut App) {
     for index in 0..state.notes.len() {
         rows.push(Row::Note(index));
     }
-    if state.notes.is_empty() && !searching {
-        rows.push(Row::Empty(if state.scope == Scope::Trash { "The trash is empty" } else { "No notes yet. Ctrl+N makes one." }));
+    if state.notes.is_empty() {
+        rows.push(Row::Empty(match state.scope {
+            _ if searching => "Try fewer words, or part of one.",
+            Scope::Trash => "The trash is empty",
+            Scope::Pinned => "Right-click a note to pin it.",
+            _ => "No notes yet. Ctrl+N makes one.",
+        }));
     }
     let mut y = 0;
     state.rows = rows
@@ -456,6 +466,36 @@ fn list_height(state: &App) -> i32 {
 fn clamp_scroll(state: &mut App) {
     let visible = state.client().bottom - state.list_top();
     state.scroll = state.scroll.clamp(0, (list_height(state) - visible + state.px(8)).max(0));
+}
+
+/// The thumb beside the notes list, when there's more of it than fits.
+fn list_thumb(state: &App) -> Option<RECT> {
+    let (top, bottom) = (state.list_top(), state.client().bottom - state.px(4));
+    let (track, all) = (bottom - top, list_height(state) + state.px(8));
+    let visible = state.client().bottom - top;
+    if state.sidebar_width() == 0 || all <= visible || track < state.px(60) {
+        return None;
+    }
+    let height = ((visible as i64 * track as i64 / all as i64) as i32).max(state.px(28));
+    let y = top + ((track - height) as i64 * state.scroll as i64 / (all - visible) as i64) as i32;
+    let right = state.sidebar_width() - state.px(2);
+    Some(RECT { left: right - state.px(4), top: y, right, bottom: y + height })
+}
+
+/// Whether a point is on the thumb, with a little room to its left. The sidebar's edge, which
+/// resizes it, is on the right.
+fn on_thumb(state: &App, x: i32, y: i32) -> bool {
+    list_thumb(state).is_some_and(|thumb| x >= thumb.left - state.px(4) && x < thumb.right - state.px(1) && y >= thumb.top && y < thumb.bottom)
+}
+
+fn drag_thumb(state: &mut App, y: i32) {
+    let (Some(grab), Some(thumb)) = (state.thumb_grab, list_thumb(state)) else { return };
+    let top = state.list_top();
+    let room = (state.client().bottom - state.px(4) - top - (thumb.bottom - thumb.top)).max(1);
+    let hidden = list_height(state) + state.px(8) - (state.client().bottom - top);
+    state.scroll = ((y - grab - top) as i64 * hidden as i64 / room as i64) as i32;
+    clamp_scroll(state);
+    invalidate(state.hwnd);
 }
 
 fn row_at(state: &App, x: i32, y: i32) -> Option<usize> {
@@ -561,7 +601,7 @@ unsafe fn paint_sidebar(state: &mut App, dc: HDC, rect: RECT) {
         let plus = RECT { left: rect.right - px(12 + 28), top: middle - px(14), right: rect.right - px(12), bottom: middle + px(14) };
         let plus_hot = state.hover_row.is_none() && hovering(state.hwnd, &plus);
         if plus_hot {
-            gfx::round_rect(dc, &plus, px(RADIUS), theme.hover);
+            gfx::round_rect(dc, &plus, px(RADIUS), if state.pressed == Some(Button::NewNote) { theme.selection } else { theme.hover });
         }
         gfx::icon(dc, &plus, gfx::Icon::Plus, px(16), if plus_hot { theme.text } else { theme.secondary });
         state.buttons.push((plus, Button::NewNote));
@@ -622,16 +662,22 @@ unsafe fn paint_sidebar(state: &mut App, dc: HDC, rect: RECT) {
                     SelectObject(dc, state.fonts.small.into());
                     let date = short_date(note.updated_at);
                     let date_width = gfx::text_width(dc, &date);
-                    let first = RECT { top: area.top + px(7), bottom: area.top + px(27), ..inner };
+                    // With nothing under the title, it sits in the middle of the row.
+                    let first = if note.preview.is_empty() { inner } else { RECT { top: area.top + px(7), bottom: area.top + px(27), ..inner } };
                     gfx::text(dc, &date, &first, theme.tertiary, DT_RIGHT);
                     let title_rect = RECT { right: inner.right - date_width - px(8), ..first };
                     SelectObject(dc, state.fonts.strong.into());
                     let title = if note.title.is_empty() { "Untitled note" } else { &note.title };
                     gfx::text(dc, title, &title_rect, if note.title.is_empty() { theme.tertiary } else { theme.text }, DT_LEFT | DT_END_ELLIPSIS);
                     SelectObject(dc, state.fonts.small.into());
-                    let preview = if note.preview.is_empty() { "No more text" } else { &note.preview };
-                    gfx::text(dc, preview, &RECT { top: area.top + px(25), bottom: area.top + px(44), ..inner }, theme.tertiary, DT_LEFT | DT_END_ELLIPSIS);
+                    gfx::text(dc, &note.preview, &RECT { top: area.top + px(25), bottom: area.top + px(44), ..inner }, theme.tertiary, DT_LEFT | DT_END_ELLIPSIS);
                 }
+            }
+        }
+        if state.over_list || state.thumb_grab.is_some() {
+            if let Some(thumb) = list_thumb(state) {
+                let ink = theme.sidebar.mix(theme.text, if state.thumb_grab.is_some() { 0.42 } else { 0.24 });
+                gfx::round_rect(dc, &thumb, thumb.right - thumb.left, ink);
             }
         }
         let _ = RestoreDC(dc, saved);
@@ -813,7 +859,7 @@ unsafe fn paint_tabs(state: &mut App, dc: HDC, strip: RECT) {
             if on {
                 gfx::round_rect(dc, &area, px(RADIUS), if hot { theme.accent_soft.mix(theme.accent, 0.12) } else { theme.accent_soft });
             } else if hot {
-                gfx::round_rect(dc, &area, px(RADIUS), theme.hover);
+                gfx::round_rect(dc, &area, px(RADIUS), if state.pressed == Some(Button::Preview) { theme.selection } else { theme.hover });
             }
             gfx::icon(dc, &area, gfx::Icon::Read, px(16), if on { theme.accent } else if hot { theme.text } else { theme.secondary });
             state.buttons.push((area, Button::Preview));
@@ -862,6 +908,7 @@ unsafe fn paint_bar(state: &mut App, dc: HDC, bar: RECT) {
             x = replace_field.right + px(8);
         }
         let hwnd = state.hwnd;
+        let pressed = state.pressed;
         let mut pushed = Vec::new();
         // Quiet buttons: no fill until hovered; switched-on toggles take the soft accent.
         let mut button = |label: &str, icon: Option<gfx::Icon>, kind: Button, on: bool, x: &mut i32| {
@@ -869,9 +916,9 @@ unsafe fn paint_bar(state: &mut App, dc: HDC, bar: RECT) {
             let area = RECT { left: *x, top: bar.top + px(7), right: *x + width, bottom: bar.bottom - px(7) };
             let hot = hovering(hwnd, &area);
             if on {
-                gfx::round_rect(dc, &area, px(RADIUS), theme.accent_soft);
+                gfx::round_rect(dc, &area, px(RADIUS), if hot { theme.accent_soft.mix(theme.accent, 0.12) } else { theme.accent_soft });
             } else if hot {
-                gfx::round_rect(dc, &area, px(RADIUS), theme.selection);
+                gfx::round_rect(dc, &area, px(RADIUS), if pressed == Some(kind) { theme.selection.mix(theme.text, 0.08) } else { theme.selection });
             }
             let ink = if on { theme.accent } else if hot { theme.text } else { theme.secondary };
             match icon {
@@ -2652,6 +2699,10 @@ fn mouse_move(state: &mut App, x: i32, y: i32) {
         layout(state);
         return;
     }
+    if state.thumb_grab.is_some() {
+        drag_thumb(state, y);
+        return;
+    }
     if state.page.is_some() {
         page::mouse_move(state, x, y);
         track_leave(state.hwnd);
@@ -2662,21 +2713,15 @@ fn mouse_move(state: &mut App, x: i32, y: i32) {
     let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     // Buttons and tabs' close crosses light up too, so they count as what's under the pointer.
     let hot = (state.buttons.iter().position(|(r, _)| inside(r)), tab.filter(|&i| inside(&state.tab_hits[i].1)));
-    if row != state.hover_row || tab != state.hover_tab || hot != state.hover_hot {
+    let over_list = x < state.sidebar_width() && y >= state.list_top();
+    if row != state.hover_row || tab != state.hover_tab || hot != state.hover_hot || over_list != state.over_list {
+        state.over_list = over_list;
         state.hover_row = row;
         state.hover_tab = tab;
         state.hover_hot = hot;
         invalidate(state.hwnd);
     }
     track_leave(state.hwnd);
-}
-
-/// Asks for WM_MOUSELEAVE, so hover marks go when the pointer does.
-fn track_leave(hwnd: HWND) {
-    let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-    unsafe {
-        let _ = TrackMouseEvent(&mut track);
-    }
 }
 
 fn on_sidebar_edge(state: &App, x: i32) -> bool {
@@ -2690,7 +2735,25 @@ fn click(state: &mut App, x: i32, y: i32) {
         return;
     }
     if let Some((_, button)) = state.buttons.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).copied() {
-        press(state, button);
+        // The menu opens as the mouse goes down, as menus do. The rest wait for it to come up on
+        // them, so a press can still be taken back by moving off.
+        if button == Button::Menu {
+            press(state, button);
+            return;
+        }
+        state.pressed = Some(button);
+        unsafe {
+            SetCapture(state.hwnd);
+        }
+        invalidate(state.hwnd);
+        return;
+    }
+    if on_thumb(state, x, y) {
+        state.thumb_grab = list_thumb(state).map(|thumb| y - thumb.top);
+        unsafe {
+            SetCapture(state.hwnd);
+        }
+        invalidate(state.hwnd);
         return;
     }
     if on_sidebar_edge(state, x) {
@@ -2820,6 +2883,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
             WM_MOUSELEAVE => {
                 state.hover_row = None;
                 state.hover_tab = None;
+                state.hover_hot = (None, None);
+                state.over_list = false;
                 page::mouse_leave(state);
                 invalidate(hwnd);
                 LRESULT(0)
@@ -2842,11 +2907,37 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                 click(state, util::loword(lparam.0), util::hiword(lparam.0));
                 LRESULT(0)
             }
+            // The second press of a quick pair: Next, Next steps twice.
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = (util::loword(lparam.0), util::hiword(lparam.0));
+                if state.page.is_none() && state.buttons.iter().any(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                    click(state, x, y);
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
+                let pressed = state.pressed.take();
+                if state.thumb_grab.take().is_some() || pressed.is_some() {
+                    let _ = ReleaseCapture();
+                    invalidate(hwnd);
+                }
                 if state.resizing {
                     state.resizing = false;
                     let _ = ReleaseCapture();
                     state.save_settings();
+                }
+                if let Some(button) = pressed {
+                    let (x, y) = (util::loword(lparam.0), util::hiword(lparam.0));
+                    if state.buttons.iter().any(|(r, b)| *b == button && x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                        press(state, button);
+                    }
+                }
+                LRESULT(0)
+            }
+            // Something else took the mouse, such as a dialog or Alt+Tab.
+            WM_CAPTURECHANGED => {
+                if state.pressed.take().is_some() | state.thumb_grab.take().is_some() {
+                    invalidate(hwnd);
                 }
                 LRESULT(0)
             }
@@ -3205,6 +3296,9 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             hover_tab: None,
             hover_hot: (None, None),
             buttons: Vec::new(),
+            pressed: None,
+            over_list: false,
+            thumb_grab: None,
             bar: None,
             bar_edit,
             replace_edit,

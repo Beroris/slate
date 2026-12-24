@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub fn wide(text: &str) -> Vec<u16> {
@@ -15,6 +15,16 @@ pub fn scale(value: i32, dpi: u32) -> i32 {
 
 pub fn key_held(key: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(key.0 as i32) < 0 }
+}
+
+pub const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// Asks for WM_MOUSELEAVE, so hover marks go when the pointer does.
+pub fn track_leave(hwnd: HWND) {
+    let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+    unsafe {
+        let _ = TrackMouseEvent(&mut track);
+    }
 }
 
 pub fn loword(value: isize) -> i32 {

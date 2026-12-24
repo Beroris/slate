@@ -183,6 +183,8 @@ struct Doc {
     spaces: bool,
     title: String,
     status_hits: Vec<(RECT, StatusItem)>,
+    /// The status bar item under the pointer.
+    status_hover: Option<StatusItem>,
     /// A message in the status bar until the next change, such as "Reloaded".
     notice: Option<String>,
     /// Counts changes, so a backup is written only when there's something new.
@@ -2756,10 +2758,17 @@ unsafe fn paint_status(state: &mut Doc, dc: HDC, rect: RECT, px: impl Fn(i32) ->
                 break;
             }
             let area = RECT { left: right - width, right, ..rect };
-            gfx::text(dc, label, &area, if item.is_some() { theme.secondary } else { theme.tertiary }, DT_RIGHT);
+            let mut ink = theme.tertiary;
             if let Some(item) = item {
-                state.status_hits.push((RECT { left: area.left - px(6), right: area.right + px(6), ..area }, *item));
+                let hit = RECT { left: area.left - px(7), right: area.right + px(7), ..area };
+                ink = theme.secondary;
+                if state.status_hover == Some(*item) {
+                    gfx::round_rect(dc, &RECT { top: hit.top + px(4), bottom: hit.bottom - px(3), ..hit }, px(10), theme.selection);
+                    ink = theme.text;
+                }
+                state.status_hits.push((hit, *item));
             }
+            gfx::text(dc, label, &area, ink, DT_RIGHT);
             right -= width + gap;
         }
         // The message has what's left over, and is cut short rather than drawn over.
@@ -2978,6 +2987,24 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             }
             WM_LBUTTONDOWN => {
                 status_click(hwnd, crate::util::loword(lparam.0), crate::util::hiword(lparam.0));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = (crate::util::loword(lparam.0), crate::util::hiword(lparam.0));
+                if let Some(state) = doc_state(hwnd) {
+                    let over = state.status_hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, item)| *item);
+                    if over != state.status_hover {
+                        state.status_hover = over;
+                        refresh_status(hwnd);
+                    }
+                    crate::util::track_leave(hwnd);
+                }
+                LRESULT(0)
+            }
+            crate::util::WM_MOUSELEAVE => {
+                if doc_state(hwnd).is_some_and(|state| state.status_hover.take().is_some()) {
+                    refresh_status(hwnd);
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -3355,6 +3382,7 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
             spaces: context.settings.insert_spaces,
             title,
             status_hits: Vec::new(),
+            status_hover: None,
             notice: None,
             edits: 0,
         });
