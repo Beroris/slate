@@ -190,4 +190,25 @@ mod tests {
         assert_eq!(plain_path(r"\\?\UNC\nas\share\a.txt"), r"\\nas\share\a.txt");
         assert_eq!(plain_path(r"\\nas\share\a.txt"), r"\\nas\share\a.txt");
     }
+
+    #[test]
+    fn a_backup_that_cant_be_deleted_doesnt_come_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("slate-util-{}.txt", std::process::id()));
+        std::fs::write(&path, "text").unwrap();
+        assert_eq!(read_backup(&path).as_deref(), Some("text"));
+        // Open elsewhere, for reading and writing but not deleting.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&path).unwrap();
+        discard_backup(&path);
+        assert!(path.exists());
+        assert_eq!(read_backup(&path), None);
+        drop(held);
+        assert_eq!(read_backup(&path), None);
+        assert!(!path.exists(), "it goes once it can");
+        // One that was emptied on purpose is still a backup.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(read_backup(&path).as_deref(), Some(""));
+        discard_backup(&path);
+        assert!(!path.exists());
+    }
 }
