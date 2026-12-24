@@ -422,11 +422,19 @@ fn closing_a_tab_asks_and_does_as_its_told() {
     slate.quit();
 }
 
+/// Makes saving fail partway. Another program shares the file for writing but not deleting, so it
+/// can't be swapped, and locks what's in it, so writing over it stops once the file has grown.
+fn block_writing(file: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(file).unwrap();
+    held.lock_shared().unwrap();
+    held
+}
+
 /// A save that fails partway leaves the tab as the only place with the whole text, so the tab counts
 /// as unsaved even if nothing was typed in it.
 #[test]
 fn a_failed_save_that_touched_the_file_leaves_the_tab_unsaved() {
-    use std::os::windows::fs::OpenOptionsExt;
     // Saved with one kind of line ending, it's a byte longer.
     const MIXED: &[u8] = b"one\r\ntwo\r\nthree\n";
     let place = Place::new("damaged");
@@ -434,10 +442,7 @@ fn a_failed_save_that_touched_the_file_leaves_the_tab_unsaved() {
     place.session(vec![tab(&file)]);
     let slate = place.start();
 
-    // Another program shares the file for writing but not deleting, so it can't be swapped, and
-    // locks what's in it, so writing over it stops after the file has grown.
-    let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&file).unwrap();
-    held.lock_shared().unwrap();
+    let held = block_writing(&file);
     slate.save();
     slate.answer("Couldn't save the file", Some("OK"));
     slate.settled();
@@ -448,6 +453,7 @@ fn a_failed_save_that_touched_the_file_leaves_the_tab_unsaved() {
     assert_eq!(slate.text(), "one\ntwo\nthree\n");
 
     // It was Slate that changed the file, so saving again doesn't ask about another program.
+    held.unlock().unwrap();
     drop(held);
     slate.save();
     slate.settled();
@@ -568,6 +574,48 @@ fn a_file_changed_while_closed_can_be_reloaded() {
     assert_eq!(read(&file), "theirs, longer");
     slate.quit();
     assert_eq!(place.backups(), 0);
+}
+
+#[test]
+fn a_file_changed_again_while_its_asked_about_is_asked_about_again() {
+    let (_place, file, slate) = change_while_closed("again", by_another_program);
+    slate.answer(CHANGED, None);
+    slate.ready();
+    slate.save();
+    slate.expect_question(CHANGED);
+    std::fs::write(&file, "theirs, longer still").unwrap();
+    slate.answer(CHANGED, Some("Keep my changes"));
+    slate.answer(CHANGED, None);
+    slate.settled();
+    assert_eq!(read(&file), "theirs, longer still");
+    slate.save();
+    slate.answer(CHANGED, Some("Keep my changes"));
+    slate.settled();
+    assert_eq!(read(&file), "my old");
+}
+
+#[test]
+fn text_given_up_by_reloading_doesnt_come_back() {
+    let place = Place::new("givenup");
+    let file = place.file("a.txt", b"old");
+    place.session(vec![tab(&file)]);
+    let slate = place.start();
+    slate.type_in(slate.editor(), "my ");
+    slate.back_up();
+    by_another_program(&file);
+    slate.save();
+    slate.answer(CHANGED, Some("Reload"));
+    slate.settled();
+    // Unsaved again, with nothing typed since the backup.
+    let held = block_writing(&file);
+    slate.save();
+    slate.answer("Couldn't save the file", Some("OK"));
+    slate.settled();
+    held.unlock().unwrap();
+    drop(held);
+    slate.back_up();
+    slate.crash();
+    assert_eq!(place.start().text(), "theirs, longer");
 }
 
 #[test]

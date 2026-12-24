@@ -3279,6 +3279,8 @@ fn load_file(hwnd: HWND, decoded: Decoded, stamp: Option<Stamp>) {
     state.plain = decoded.text.len() > COLOUR_LIMIT;
     put_text(hwnd, &decoded.text);
     if let Some(state) = doc_state(hwnd) {
+        // A backup of the text that was here before isn't one of this.
+        state.edits += 1;
         state.dirty = false;
         state.tell_main();
     }
@@ -3497,12 +3499,13 @@ pub fn save_file(hwnd: HWND, path: Option<&str>) -> Result<(), SaveError> {
     let before = file_stamp(&target);
     if let Err(error) = crate::files::write_replacing(&target, &bytes) {
         // Putting the old text back changes the file's time, which isn't another program's doing.
-        let own = matches!(&state.kind, Kind::File { path: Some(own) } if *own == target);
+        let own = matches!(&state.kind, Kind::File { path: Some(own) } if own.eq_ignore_ascii_case(&target));
         if error.touched && own && before.is_some() && before == state.facts.stamp {
             state.facts.stamp = file_stamp(&target);
         }
-        // The file may be damaged now, and this tab the only place with its text.
-        if error.touched && own {
+        // The file may be damaged or gone now, and this tab the only place with its text.
+        let gone = before.is_some() && file_stamp(&target).is_none();
+        if own && (error.touched || gone) {
             mark_changed(hwnd);
         }
         return Err(SaveError::Io(error.to_string()));
@@ -3572,12 +3575,11 @@ pub fn reload(hwnd: HWND) -> bool {
     true
 }
 
-/// Remembers the file as it is on disk now, after the user chose to keep their version.
-pub fn accept_disk(hwnd: HWND) {
+/// Remembers the file as it was at `seen`, after the user chose to keep their version. A change
+/// since then is asked about too.
+pub fn accept_disk(hwnd: HWND, seen: Option<Stamp>) {
     if let Some(state) = doc_state(hwnd) {
-        if let Kind::File { path: Some(path) } = &state.kind {
-            state.facts.stamp = file_stamp(path);
-        }
+        state.facts.stamp = seen;
     }
 }
 

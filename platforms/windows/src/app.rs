@@ -1508,7 +1508,13 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
 /// Looks at a tab's file before saving over it. Returns nothing if saving can go ahead, or
 /// whether the tab counts as saved if it can't.
 fn settle_disk(state: &mut App, tab: HWND) -> Option<bool> {
-    match check_disk(state, tab) {
+    let mut looked = check_disk(state, tab);
+    // It may have changed again while the question was up. That's asked about once more and no
+    // further, so a file that's written to all the time can still be saved.
+    if looked == Looked::Kept && state.tabs.contains(&tab) {
+        looked = check_disk(state, tab);
+    }
+    match looked {
         Looked::Kept => (!state.tabs.contains(&tab)).then_some(false),
         // There's nothing left to save.
         Looked::Reloaded => Some(true),
@@ -1671,6 +1677,8 @@ fn check_disk(state: &mut App, tab: HWND) -> Looked {
                 let name = doc::info(tab).map(|i| i.title).unwrap_or_default();
                 let title = format!("{name} was changed by another program.");
                 let choice = |label, result| crate::dialog::Choice { label, result };
+                // It may change again while the question is up.
+                let seen = doc::file_path(tab).and_then(|path| doc::file_stamp(&path));
                 let answer = crate::dialog::ask(
                     state.hwnd,
                     &crate::dialog::Spec {
@@ -1686,9 +1694,7 @@ fn check_disk(state: &mut App, tab: HWND) -> Looked {
                 settle_disk_waiting(tab);
                 match answer {
                     IDYES => looked = if doc::reload(tab) { Looked::Reloaded } else { Looked::Unreadable },
-                    IDNO => {
-                        doc::accept_disk(tab);
-                    }
+                    IDNO => doc::accept_disk(tab, seen),
                     _ => looked = Looked::Cancelled,
                 }
             }
@@ -1696,7 +1702,7 @@ fn check_disk(state: &mut App, tab: HWND) -> Looked {
         }
         Disk::Gone => {
             // Kept open with its text, marked unsaved, so saving puts it back.
-            doc::accept_disk(tab);
+            doc::accept_disk(tab, None);
             doc::mark_changed(tab);
             invalidate(state.hwnd);
         }
