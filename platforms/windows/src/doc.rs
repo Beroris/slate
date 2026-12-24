@@ -152,6 +152,11 @@ struct Doc {
     prose: bool,
     styler: Styler,
     styling: bool,
+    /// A typed character is on its way into the text.
+    typing: bool,
+    /// Something other than plain typing changed the text since the last restyle, so any line may
+    /// have become another kind.
+    check_kinds: bool,
     restyle_posted: bool,
     /// How far down the text was scrolled when the main window was last told.
     seen_scroll: i32,
@@ -281,13 +286,13 @@ fn read_text(edit: HWND) -> String {
             lpUsedDefChar: std::ptr::null_mut(),
         };
         let copied = SendMessageW(edit, EM_GETTEXTEX, Some(WPARAM(&request as *const _ as usize)), Some(LPARAM(buffer.as_mut_ptr() as isize))).0.max(0) as usize;
-        let mut units16: Vec<u16> = buffer[..copied.min(units)].to_vec();
-        for unit in &mut units16 {
+        buffer.truncate(copied.min(units));
+        for unit in &mut buffer {
             if *unit == b'\r' as u16 {
                 *unit = b'\n' as u16;
             }
         }
-        String::from_utf16_lossy(&units16)
+        String::from_utf16_lossy(&buffer)
     }
 }
 
@@ -397,6 +402,8 @@ fn paragraph_of(tom: &ITextDocument, unit: i32) -> (usize, i32) {
 #[derive(Default)]
 struct Styler {
     lines: Vec<(String, md::Line)>,
+    /// Where each of `lines` starts, in units.
+    starts: Vec<i32>,
     fonts: HashMap<Look, ITextFont>,
     paras: HashMap<u8, ITextPara>,
     /// With formatting on: each line's text and kind, as of the last restyle.
@@ -579,35 +586,53 @@ fn style_line(styler: &mut Styler, tom: &ITextDocument, start: i32, line: &str, 
 /// Restyles a formatted note's lines whose text or kind changed, or all of them.
 fn restyle_formatted(state: &mut Doc, text: String, all: bool) {
     let Some(tom) = state.tom.clone() else { return };
-    let mut starts = Vec::new();
+    let check_kinds = std::mem::take(&mut state.check_kinds);
+    // Asking the control what kind every line is takes far longer than anything else here. After
+    // plain typing within a line, no other line can have changed kind, so only that one is asked.
+    let typed_only = !all && !check_kinds && state.styler.rich.len() == state.lines;
+    let mut changed: Vec<(usize, i32)> = Vec::new();
     let mut at = 0;
-    let lines: Vec<(String, Block)> = text
-        .split('\n')
-        .map(|line| {
-            starts.push(at);
-            let entry = (line.to_string(), block_at(&tom, at));
+    if typed_only {
+        for (index, line) in text.split('\n').enumerate() {
+            let entry = &mut state.styler.rich[index];
+            if entry.0 != line {
+                *entry = (line.to_string(), block_at(&tom, at));
+                changed.push((index, at));
+            }
             at += units(line) + 1;
-            entry
-        })
-        .collect();
-    let (first, end) = if all { (0, lines.len()) } else { changed_range(&state.styler.rich, &lines) };
+        }
+    } else {
+        let mut starts = Vec::with_capacity(state.lines);
+        let lines: Vec<(String, Block)> = text
+            .split('\n')
+            .map(|line| {
+                starts.push(at);
+                let entry = (line.to_string(), block_at(&tom, at));
+                at += units(line) + 1;
+                entry
+            })
+            .collect();
+        let (first, end) = if all { (0, lines.len()) } else { changed_range(&state.styler.rich, &lines) };
+        changed.extend((first..end).map(|index| (index, starts[index])));
+        state.styler.rich = lines;
+    }
     state.text = text;
-    if first < end {
+    if !changed.is_empty() {
         let size = state.text_size();
         let theme = state.theme;
         state.styling = true;
         unsafe {
             let _ = tom.Undo(tomSuspend.0);
             let _ = tom.Freeze();
-            for index in first..end {
-                style_line(&mut state.styler, &tom, starts[index], &lines[index].0, lines[index].1, &theme, size);
+            for (index, start) in changed {
+                let (line, block) = state.styler.rich[index].clone();
+                style_line(&mut state.styler, &tom, start, &line, block, &theme, size);
             }
             let _ = tom.Unfreeze();
             let _ = tom.Undo(tomResume.0);
         }
         state.styling = false;
     }
-    state.styler.rich = lines;
 }
 
 /// The lines `first..end` of `new` that differ from `old`, matching from both ends.
@@ -682,6 +707,15 @@ fn restyle(hwnd: HWND, all: bool) {
     }
     state.pending_count = pending.iter().filter(|p| **p).count();
     state.pending = pending;
+    let mut at = 0i32;
+    state.styler.starts = lines
+        .iter()
+        .map(|(line, _)| {
+            let start = at;
+            at += units(line) + 1;
+            start
+        })
+        .collect();
     state.styler.lines = lines;
     style_visible(hwnd);
     crate::util::trace_since("file styled", started);
@@ -725,13 +759,6 @@ fn style_pending(state: &mut Doc, range: std::ops::Range<usize>, budget: usize, 
     if waiting.is_empty() {
         return 0;
     }
-    // Where each line starts.
-    let mut starts = Vec::with_capacity(state.styler.lines.len());
-    let mut at = 0i32;
-    for (line, _) in &state.styler.lines {
-        starts.push(at);
-        at += units(line) + 1;
-    }
     let size = state.text_size();
     let theme = state.theme;
     let base = if state.prose { gfx::ui_face() } else { gfx::mono_face() };
@@ -746,7 +773,7 @@ fn style_pending(state: &mut Doc, range: std::ops::Range<usize>, budget: usize, 
                 break;
             }
             let (line, look) = state.styler.lines[index].clone();
-            let start = starts[index];
+            let start = state.styler.starts[index];
             for run in &look.runs {
                 if let (Ok(range), Some(font)) = (tom.Range(start + run.start as i32, start + run.end as i32), state.styler.font(&tom, run.look, &theme, size, base)) {
                     let _ = range.SetFont(&font);
@@ -2112,7 +2139,12 @@ unsafe extern "system" fn edit_proc(edit: HWND, message: u32, wparam: WPARAM, lp
                 if let Some(result) = char_typed(parent, wparam.0 as u32) {
                     return result;
                 }
+                // Backspace too: joining two lines changes how many there are, which is checked.
+                state.typing = wparam.0 >= 0x20 || wparam.0 == 0x08;
                 let result = CallWindowProcW(original, edit, message, wparam, lparam);
+                if let Some(state) = doc_state(parent) {
+                    state.typing = false;
+                }
                 if let Some(typed) = char::from_u32(wparam.0 as u32) {
                     after_typed(parent, typed);
                 }
@@ -2961,6 +2993,7 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                         if !state.styling {
                             let was_dirty = state.dirty;
                             state.edits += 1;
+                            state.check_kinds |= !state.typing;
                             state.dirty = true;
                             state.notice = None;
                             if state.is_note() {
@@ -3299,6 +3332,8 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
             prose,
             styler: Styler::default(),
             styling: false,
+            typing: false,
+            check_kinds: true,
             restyle_posted: false,
             seen_scroll: 0,
             glide: None,

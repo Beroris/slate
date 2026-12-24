@@ -142,6 +142,8 @@ struct App {
     store: Option<Store>,
     saver: Saver,
     settings: Settings,
+    /// The settings file as last written, so nothing is written while nothing changes.
+    settings_written: std::cell::RefCell<String>,
     theme: Theme,
     dpi: u32,
     fonts: Fonts,
@@ -280,9 +282,16 @@ impl App {
         self.dir.join("backups")
     }
 
+    /// Writes the settings and session, if they've changed since they were last written.
     fn save_settings(&self) {
+        let json = self.settings.to_json();
+        if *self.settings_written.borrow() == json {
+            return;
+        }
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ = util::write_atomic(&self.settings_path(), self.settings.to_json().as_bytes());
+        if util::write_atomic(&self.settings_path(), json.as_bytes()).is_ok() {
+            *self.settings_written.borrow_mut() = json;
+        }
     }
 
     fn query(&self) -> String {
@@ -3104,11 +3113,6 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
     let store = Store::open(&database);
     let store_error = store.as_ref().err().map(|e| e.to_string());
     let store = store.ok();
-    if let Some(store) = store.as_ref() {
-        let _ = store.purge_trash(slate_data::TRASH_DAYS);
-    }
-    // Setup writes the light icon, so after an update this puts the chosen one back.
-    file_icon::apply(settings.dark_file_icons);
     let theme = Theme::pick(settings.theme);
     set_menu_theme(theme.dark);
     crate::dialog::set_theme(theme);
@@ -3180,6 +3184,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             preview_seen: (0, 0),
             page: None,
             settings,
+            settings_written: Default::default(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let state = app()?;
@@ -3201,6 +3206,12 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
         }
         layout(state);
         util::trace(&format!("session restored {:.1} ms after start of create", started.elapsed().as_secs_f64() * 1000.0));
+        // Housekeeping nobody's waiting to see, once the window is up.
+        if let Some(store) = state.store.as_ref() {
+            let _ = store.purge_trash(slate_data::TRASH_DAYS);
+        }
+        // Setup writes the light icon, so after an update this puts the chosen one back.
+        file_icon::apply(state.settings.dark_file_icons);
         if !state.settings.offered_orbit_import && util::orbit_database().is_some() && state.store.is_some() {
             state.settings.offered_orbit_import = true;
             state.save_settings();
