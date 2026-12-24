@@ -101,6 +101,10 @@ unsaved file to `backups\`, then reopens them next time with the changes still u
 also written every 15 seconds while there are unsaved changes, so a crash loses little. Only closing
 a single tab with unsaved changes asks.
 
+A note whose save fails is tried again every 3 seconds, even after its tab has closed. If it still
+can't be saved when Slate closes, its text goes to `backups\` too. Slate never sweeps that folder:
+at the next start, any backup the session doesn't mention opens as a draft.
+
 **Changes on disk.** When Slate is switched back to, or a tab is chosen, the file's modified time and
 size are checked. A tab with no unsaved changes reloads quietly. One with changes asks, defaulting
 to keeping yours. A file that's been deleted stays open, marked unsaved.

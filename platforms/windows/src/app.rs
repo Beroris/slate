@@ -1714,15 +1714,8 @@ fn shut_down(state: &mut App) {
     }
     save_session(state);
     state.saver.finish();
-    // Backups no tab points to any more are left over from earlier.
-    let kept: HashSet<String> = state.backups.values().map(|(_, n)| n.clone()).collect();
-    if let Ok(entries) = std::fs::read_dir(state.backups_dir()) {
-        for entry in entries.flatten() {
-            if !kept.contains(&entry.file_name().to_string_lossy().into_owned()) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
+    // Closing a tab or saving its file removes its backup. Any other is somebody's text, and
+    // opens as a draft next time.
 }
 
 fn restore_session(state: &mut App) {
@@ -1769,14 +1762,14 @@ fn restore_session(state: &mut App) {
     }
 }
 
-/// Opens every backup as a draft, when the settings that say whose they are couldn't be read.
-/// Left alone, they'd be cleared away as leftovers when Slate closes.
+/// Opens every backup the session didn't mention as a draft: a note that couldn't be saved as
+/// Slate closed, or anything at all when the settings were damaged.
 fn rescue_backups(state: &mut App) {
     let dir = state.backups_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".txt") {
+        if !name.ends_with(".txt") || state.backups.values().any(|(_, known)| *known == name) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
@@ -3212,21 +3205,14 @@ fn initial_place(settings: &Settings) -> (i32, i32, i32, i32, bool) {
     (CW_USEDEFAULT, CW_USEDEFAULT, 1180, 780, false)
 }
 
-/// The settings, and whether the file was there but couldn't be read. A damaged file is kept as
-/// `settings.damaged.json`.
-fn read_settings(dir: &std::path::Path) -> (Settings, bool) {
+/// The settings, or the defaults. A damaged file is kept as `settings.damaged.json`.
+fn read_settings(dir: &std::path::Path) -> Settings {
     let path = dir.join("settings.json");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => return (Settings::default(), error.kind() != std::io::ErrorKind::NotFound),
-    };
-    match std::str::from_utf8(&bytes).ok().and_then(Settings::read) {
-        Some(settings) => (settings, false),
-        None => {
-            let _ = std::fs::copy(&path, dir.join("settings.damaged.json"));
-            (Settings::default(), true)
-        }
-    }
+    let Ok(bytes) = std::fs::read(&path) else { return Settings::default() };
+    std::str::from_utf8(&bytes).ok().and_then(Settings::read).unwrap_or_else(|| {
+        let _ = std::fs::copy(&path, dir.join("settings.damaged.json"));
+        Settings::default()
+    })
 }
 
 /// Makes the main window, opens the notes and brings back the last session.
@@ -3234,7 +3220,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
     let started = std::time::Instant::now();
     let dir = util::data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let (settings, damaged) = read_settings(&dir);
+    let settings = read_settings(&dir);
     let database = dir.join("slate.db");
     let store = Store::open(&database);
     let store_error = store.as_ref().err().map(|e| e.to_string());
@@ -3268,7 +3254,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
         let search = make_field(hwnd, "Search notes   Ctrl+P", fonts.ui);
         let bar_edit = make_field(hwnd, "", fonts.ui);
         let replace_edit = make_field(hwnd, "Replace with", fonts.ui);
-        let saver = Saver::start(database, SendHwnd::new(hwnd));
+        let saver = Saver::start(database, dir.join("backups"), SendHwnd::new(hwnd));
         let state = Box::new(App {
             hwnd,
             dir,
@@ -3327,9 +3313,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             tell(hwnd, &format!("Slate couldn't open its notes, so notes are unavailable for now. Files still work.\n\n{error}"));
         }
         restore_session(state);
-        if damaged {
-            rescue_backups(state);
-        }
+        rescue_backups(state);
         for file in files {
             open_path(state, file, false);
         }
