@@ -422,6 +422,42 @@ fn closing_a_tab_asks_and_does_as_its_told() {
     slate.quit();
 }
 
+/// A save that fails partway leaves the tab as the only place with the whole text, so the tab counts
+/// as unsaved even if nothing was typed in it.
+#[test]
+fn a_failed_save_that_touched_the_file_leaves_the_tab_unsaved() {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Saved with one kind of line ending, it's a byte longer.
+    const MIXED: &[u8] = b"one\r\ntwo\r\nthree\n";
+    let place = Place::new("damaged");
+    let file = place.file("a.txt", MIXED);
+    place.session(vec![tab(&file)]);
+    let slate = place.start();
+
+    // Another program shares the file for writing but not deleting, so it can't be swapped, and
+    // locks what's in it, so writing over it stops after the file has grown.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&file).unwrap();
+    held.lock_shared().unwrap();
+    slate.save();
+    slate.answer("Couldn't save the file", Some("OK"));
+    slate.settled();
+    assert_ne!(std::fs::read(&file).unwrap(), MIXED, "the file was touched");
+    slate.close_tab();
+    slate.answer("Save changes to a.txt?", Some("Cancel"));
+    slate.settled();
+    assert_eq!(slate.text(), "one\ntwo\nthree\n");
+
+    // It was Slate that changed the file, so saving again doesn't ask about another program.
+    drop(held);
+    slate.save();
+    slate.settled();
+    assert_eq!(read(&file), "one\r\ntwo\r\nthree\r\n");
+    slate.close_tab();
+    slate.settled();
+    assert!(slate.editors().is_empty());
+    slate.quit();
+}
+
 // --- The database stuck while closing -------------------------------------------------------
 
 #[test]
