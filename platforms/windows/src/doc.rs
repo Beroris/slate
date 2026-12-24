@@ -226,7 +226,9 @@ impl Doc {
             return;
         }
         self.dirty = false;
+        let started = Instant::now();
         let body = self.body();
+        crate::util::trace_since("note read for saving", started);
         self.title = note_title(&body);
         self.save_state = SaveState::Saving;
         if self.saver.send(SaveReq::Note { id, body, doc: self.self_handle }).is_err() {
@@ -627,6 +629,7 @@ fn plain_lines(text: &str) -> Vec<md::Line> {
 fn restyle(hwnd: HWND, all: bool) {
     let Some(state) = doc_state(hwnd) else { return };
     state.restyle_posted = false;
+    let started = Instant::now();
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_RESTYLE);
     }
@@ -641,6 +644,7 @@ fn restyle(hwnd: HWND, all: bool) {
     state.lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
     if state.formatted {
         restyle_formatted(state, text, all);
+        crate::util::trace_since("note styled", started);
         return;
     }
     let looks = match (state.is_note(), state.facts.language) {
@@ -670,6 +674,7 @@ fn restyle(hwnd: HWND, all: bool) {
     state.pending = pending;
     state.styler.lines = lines;
     style_visible(hwnd);
+    crate::util::trace_since("file styled", started);
 }
 
 /// The lines on screen, with a margin.

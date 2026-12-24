@@ -372,6 +372,7 @@ fn apply_theme(state: &mut App) {
 // --- Notes list -----------------------------------------------------------------------------
 
 fn refresh_notes(state: &mut App) {
+    let started = std::time::Instant::now();
     let query = state.query();
     let Some(store) = state.store.as_ref() else { return };
     let scope = if query.trim().is_empty() { state.scope } else if state.scope == Scope::Trash { Scope::Trash } else { Scope::All };
@@ -385,6 +386,7 @@ fn refresh_notes(state: &mut App) {
     }
     state.cursor = state.cursor.filter(|i| *i < state.notes.len());
     build_rows(state);
+    util::trace_since("note list read", started);
     invalidate(state.hwnd);
 }
 

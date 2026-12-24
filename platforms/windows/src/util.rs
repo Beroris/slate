@@ -105,6 +105,11 @@ pub fn trace(line: &str) {
     }
 }
 
+/// Writes how long something took, with `SLATE_TRACE` set.
+pub fn trace_since(what: &str, started: std::time::Instant) {
+    trace(&format!("{what} in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0));
+}
+
 /// Microseconds since the process started, from Windows' record of when it did.
 pub fn since_process_start() -> Option<f64> {
     use windows::Win32::Foundation::FILETIME;
