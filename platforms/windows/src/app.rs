@@ -1399,6 +1399,7 @@ fn open_path(state: &mut App, path: &str, quiet: bool) -> Option<HWND> {
         _ => {}
     }
     let started = std::time::Instant::now();
+    let stamp = doc::file_stamp(&path);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1416,7 +1417,7 @@ fn open_path(state: &mut App, path: &str, quiet: bool) -> Option<HWND> {
             return None;
         }
     }
-    let tab = doc::create(state.hwnd, &state.context(), Kind::File { path: Some(path.clone()) }, Content::File(decoded))?;
+    let tab = doc::create(state.hwnd, &state.context(), Kind::File { path: Some(path.clone()) }, Content::File(decoded, stamp))?;
     util::trace(&format!("opened {} in {:.1} ms", util::file_name(&path), started.elapsed().as_secs_f64() * 1000.0));
     add_tab(state, tab);
     state.settings.remember_file(&path);

@@ -81,7 +81,7 @@ pub struct FileFacts {
     pub lossy: bool,
     pub language: Language,
     /// The file on disk as last read or written, to notice when something else changes it.
-    pub stamp: Option<(SystemTime, u64)>,
+    pub stamp: Option<Stamp>,
 }
 
 impl Default for FileFacts {
@@ -97,10 +97,14 @@ pub struct Context {
     pub settings: Settings,
 }
 
+/// When a file was last modified, and its length.
+pub type Stamp = (SystemTime, u64);
+
 /// How the text of a new document arrives.
 pub enum Content<'a> {
     Note(&'a str),
-    File(Decoded),
+    /// A file's text, and its stamp from just before it was read.
+    File(Decoded, Option<Stamp>),
     Empty,
 }
 
@@ -2957,9 +2961,10 @@ fn reopen_with(hwnd: HWND, encoding: Encoding) {
     if state.dirty && !crate::dialog::confirm(hwnd, question, "Reopen", "Cancel", true) {
         return;
     }
+    let stamp = file_stamp(&path);
     let Ok(bytes) = std::fs::read(&path) else { return };
     let decoded = text_file::decode_as(&bytes, encoding);
-    load_file(hwnd, decoded, file_stamp(&path));
+    load_file(hwnd, decoded, stamp);
 }
 
 unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -3142,7 +3147,9 @@ fn register_class() {
     });
 }
 
-fn file_stamp(path: &str) -> Option<(SystemTime, u64)> {
+/// The file as it is now. Taken before the file is read, so a change made while it's being read or
+/// asked about is noticed afterwards.
+pub fn file_stamp(path: &str) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
@@ -3259,7 +3266,7 @@ fn detect_indent(text: &str, default_size: u8, default_spaces: bool) -> (u8, boo
 }
 
 /// Puts a file's text in, as it was read.
-fn load_file(hwnd: HWND, decoded: Decoded, stamp: Option<(SystemTime, u64)>) {
+fn load_file(hwnd: HWND, decoded: Decoded, stamp: Option<Stamp>) {
     let Some(state) = doc_state(hwnd) else { return };
     state.facts.encoding = decoded.encoding;
     state.facts.line_ending = decoded.line_ending;
@@ -3405,13 +3412,7 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
         apply_wrap(state);
         match content {
             Content::Note(body) => put_text(hwnd, body),
-            Content::File(decoded) => {
-                let stamp = match &doc_state(hwnd)?.kind {
-                    Kind::File { path: Some(path) } => file_stamp(path),
-                    _ => None,
-                };
-                load_file(hwnd, decoded, stamp);
-            }
+            Content::File(decoded, stamp) => load_file(hwnd, decoded, stamp),
             Content::Empty => put_text(hwnd, ""),
         }
         layout(hwnd);
@@ -3500,6 +3501,10 @@ pub fn save_file(hwnd: HWND, path: Option<&str>) -> Result<(), SaveError> {
         if error.touched && own && before.is_some() && before == state.facts.stamp {
             state.facts.stamp = file_stamp(&target);
         }
+        // The file may be damaged now, and this tab the only place with its text.
+        if error.touched && own {
+            mark_changed(hwnd);
+        }
         return Err(SaveError::Io(error.to_string()));
     }
     let renamed = path.is_some() && !matches!(&state.kind, Kind::File { path: Some(p) } if p.eq_ignore_ascii_case(&target));
@@ -3547,6 +3552,7 @@ pub fn check_disk(hwnd: HWND) -> Disk {
 /// Takes in what's on disk now, keeping the caret where it was.
 pub fn reload(hwnd: HWND) -> bool {
     let Some(path) = file_path(hwnd) else { return false };
+    let stamp = file_stamp(&path);
     let Ok(bytes) = std::fs::read(&path) else { return false };
     let Some(state) = doc_state(hwnd) else { return false };
     let decoded = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
@@ -3555,7 +3561,7 @@ pub fn reload(hwnd: HWND) -> bool {
         text_file::decode_as(&bytes, state.facts.encoding)
     };
     let first_line = unsafe { SendMessageW(state.edit, EM_GETFIRSTVISIBLELINE, None, None).0 };
-    load_file(hwnd, decoded, file_stamp(&path));
+    load_file(hwnd, decoded, stamp);
     if let Some(state) = doc_state(hwnd) {
         unsafe {
             SendMessageW(state.edit, EM_LINESCROLL, Some(WPARAM(0)), Some(LPARAM(first_line)));
