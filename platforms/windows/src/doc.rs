@@ -42,6 +42,8 @@ use windows::core::{BSTR, Interface, PCWSTR, w};
 const TIMER_AUTOSAVE: usize = 1;
 const TIMER_STYLE: usize = 2;
 const TIMER_RESTYLE: usize = 3;
+/// How long after a note couldn't be saved it's tried again.
+const RETRY_MS: u32 = 3_000;
 const AUTOSAVE_MS: u32 = 400;
 /// Restyles the lines that changed, once the change that's going on is finished.
 const WM_DOC_RESTYLE: u32 = WM_APP + 41;
@@ -2717,7 +2719,7 @@ unsafe fn paint_status(state: &mut Doc, dc: HDC, rect: RECT, px: impl Fn(i32) ->
         // Left: what's worth knowing about the save.
         let (message, color) = match (&state.kind, state.save_state) {
             (_, _) if state.notice.is_some() => (state.notice.clone().unwrap_or_default(), theme.secondary),
-            (Kind::Note { .. }, SaveState::Failed) => ("Couldn't save. Trying again as you type.".to_string(), theme.danger),
+            (Kind::Note { .. }, SaveState::Failed) => ("Couldn't save. Trying again\u{2026}".to_string(), theme.danger),
             (Kind::File { .. }, _) if state.facts.lossy => ("Some characters couldn't be read".to_string(), theme.warning),
             (Kind::File { .. }, _) if state.facts.mixed_endings => ("Mixed line endings".to_string(), theme.tertiary),
             _ => (String::new(), theme.tertiary),
@@ -3083,6 +3085,8 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                     } else {
                         state.save_state = SaveState::Failed;
                         state.dirty = true;
+                        // Typing on tries again sooner.
+                        let _ = SetTimer(Some(hwnd), TIMER_AUTOSAVE, RETRY_MS, None);
                     }
                     state.tell_main();
                     refresh_status(hwnd);

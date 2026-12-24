@@ -83,10 +83,14 @@ pub fn orbit_database() -> Option<PathBuf> {
 }
 
 /// Writes through a temporary file and renames it over the old one, so a crash leaves the old
-/// content or the new, never half of it.
+/// content or the new, never half of it. The new content reaches the disk before the rename does.
 pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)
 }
 

@@ -41,8 +41,11 @@ impl Saver {
 }
 
 fn run(database: PathBuf, main: SendHwnd, rx: Receiver<SaveReq>) {
-    let store = Store::open(&database);
+    let mut store = Store::open(&database);
     while let Ok(first) = rx.recv() {
+        if store.is_err() {
+            store = Store::open(&database);
+        }
         // Takes everything waiting, keeping only the newest body for each note.
         let mut batch = vec![first];
         while let Ok(next) = rx.try_recv() {

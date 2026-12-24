@@ -72,13 +72,19 @@ impl Settings {
     pub const MAX_RECENT: usize = 12;
 
     pub fn from_json(text: &str) -> Settings {
-        let mut settings: Settings = serde_json::from_str(text).unwrap_or_default();
+        Settings::read(text).unwrap_or_default()
+    }
+
+    /// The settings in `text`, or nothing if it's damaged. A damaged file may be the only record
+    /// of which backups belong to which tab, so whoever reads it shouldn't just carry on.
+    pub fn read(text: &str) -> Option<Settings> {
+        let mut settings: Settings = serde_json::from_str(text).ok()?;
         settings.note_text_size = settings.note_text_size.clamp(10, 40);
         settings.code_text_size = settings.code_text_size.clamp(9, 32);
         settings.tab_size = settings.tab_size.clamp(1, 16);
         settings.sidebar_width = settings.sidebar_width.clamp(Self::MIN_SIDEBAR, Self::MAX_SIDEBAR);
         settings.recent_files.truncate(Self::MAX_RECENT);
-        settings
+        Some(settings)
     }
 
     pub fn to_json(&self) -> String {
@@ -166,6 +172,18 @@ mod tests {
         assert!(partial.vim);
         assert_eq!(partial.tab_size, 16);
         assert!(partial.format_as_you_type);
+    }
+
+    #[test]
+    fn a_file_cut_short_is_told_from_an_old_one() {
+        let whole = Settings::default().to_json();
+        assert_eq!(Settings::read(&whole), Some(Settings::default()));
+        assert_eq!(Settings::read("{}"), Some(Settings::default()), "an old file without a setting is fine");
+        assert_eq!(Settings::read(""), None);
+        assert_eq!(Settings::read(&"\0".repeat(whole.len())), None, "what a power cut can leave");
+        for cut in 1..whole.len() {
+            assert_eq!(Settings::read(&whole[..cut]), None, "cut at {cut}");
+        }
     }
 
     #[test]

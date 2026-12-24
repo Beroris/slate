@@ -1722,6 +1722,24 @@ fn restore_session(state: &mut App) {
     }
 }
 
+/// Opens every backup as a draft, when the settings that say whose they are couldn't be read.
+/// Left alone, they'd be cleared away as leftovers when Slate closes.
+fn rescue_backups(state: &mut App) {
+    let dir = state.backups_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".txt") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        if let Some(tab) = new_file(state) {
+            doc::restore_unsaved(tab, &text);
+            state.backups.insert(tab.0 as isize, (u64::MAX, name));
+        }
+    }
+}
+
 // --- Find bar -------------------------------------------------------------------------------
 
 fn open_bar(state: &mut App, mode: Bar) {
@@ -3103,12 +3121,29 @@ fn initial_place(settings: &Settings) -> (i32, i32, i32, i32, bool) {
     (CW_USEDEFAULT, CW_USEDEFAULT, 1180, 780, false)
 }
 
+/// The settings, and whether the file was there but couldn't be read. A damaged file is kept as
+/// `settings.damaged.json`.
+fn read_settings(dir: &std::path::Path) -> (Settings, bool) {
+    let path = dir.join("settings.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => return (Settings::default(), error.kind() != std::io::ErrorKind::NotFound),
+    };
+    match std::str::from_utf8(&bytes).ok().and_then(Settings::read) {
+        Some(settings) => (settings, false),
+        None => {
+            let _ = std::fs::copy(&path, dir.join("settings.damaged.json"));
+            (Settings::default(), true)
+        }
+    }
+}
+
 /// Makes the main window, opens the notes and brings back the last session.
 pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
     let started = std::time::Instant::now();
     let dir = util::data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let settings = std::fs::read_to_string(dir.join("settings.json")).map(|t| Settings::from_json(&t)).unwrap_or_default();
+    let (settings, damaged) = read_settings(&dir);
     let database = dir.join("slate.db");
     let store = Store::open(&database);
     let store_error = store.as_ref().err().map(|e| e.to_string());
@@ -3198,6 +3233,9 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             tell(hwnd, &format!("Slate couldn't open its notes, so notes are unavailable for now. Files still work.\n\n{error}"));
         }
         restore_session(state);
+        if damaged {
+            rescue_backups(state);
+        }
         for file in files {
             open_path(state, file, false);
         }
