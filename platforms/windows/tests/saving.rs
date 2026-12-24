@@ -72,23 +72,33 @@ impl Place {
         std::fs::write(self.data().join("settings.json"), settings.to_json()).unwrap();
     }
 
-    /// Starts Slate and waits until its session is back.
+    /// Starts Slate and waits until its session is back. It mustn't ask anything.
     fn start(&self) -> Slate {
+        let slate = self.start_with(&[]);
+        slate.settled();
+        slate
+    }
+
+    /// Starts Slate with `files` to open, and waits until its session is back or it asks something.
+    fn start_with(&self, files: &[&Path]) -> Slate {
         let trace = self.data().join("trace.log");
         let _ = std::fs::remove_file(&trace);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_slate"))
+        let child = Command::new(env!("CARGO_BIN_EXE_slate"))
             .arg("--minimized")
+            .args(files)
             .env("SLATE_DATA_DIR", self.data())
             .env("SLATE_ORBIT_DB", self.root.join("none.db"))
             .env("SLATE_TRACE", "1")
             .spawn()
             .unwrap();
+        // Held by a Slate from the start, so it's stopped even if it never gets ready.
+        let mut slate = Slate { child, main: HWND::default(), trace };
         wait_for("Slate to start", || {
-            assert!(child.try_wait().unwrap().is_none(), "Slate stopped while it was starting");
-            std::fs::read_to_string(&trace).is_ok_and(|text| text.lines().any(|line| line.starts_with("ready ")))
+            assert!(slate.child.try_wait().unwrap().is_none(), "Slate stopped while it was starting");
+            slate.is_ready() || slate.question().is_some()
         });
-        let main = windows_of(child.id()).into_iter().find(|w| class_of(*w) == "SlateMain").expect("a main window");
-        Slate { child, main }
+        slate.main = windows_of(slate.child.id()).into_iter().find(|w| class_of(*w) == "SlateMain").expect("a main window");
+        slate
     }
 }
 
@@ -180,9 +190,20 @@ fn text_of(window: HWND) -> String {
 struct Slate {
     child: Child,
     main: HWND,
+    trace: PathBuf,
 }
 
 impl Slate {
+    fn is_ready(&self) -> bool {
+        std::fs::read_to_string(&self.trace).is_ok_and(|text| text.lines().any(|line| line.starts_with("ready ")))
+    }
+
+    /// Waits for the rest of the start, after an answer to a question that came up during it.
+    fn ready(&self) {
+        wait_for("Slate to finish starting", || self.is_ready());
+        self.settled();
+    }
+
     fn editors(&self) -> Vec<HWND> {
         children_of(self.main).into_iter().filter(|w| class_of(*w).eq_ignore_ascii_case("RICHEDIT50W")).collect()
     }
@@ -215,7 +236,7 @@ impl Slate {
 
     fn clear(&self) {
         send(self.editor(), EM_SETSEL, 0, -1);
-        send(self.editor(), WM_CHAR, 8, 1);
+        send(self.editor(), WM_CLEAR, 0, 0);
         assert_eq!(self.text(), "");
     }
 
@@ -455,7 +476,10 @@ fn slate_can_stay_open_when_clearing_a_note_couldnt_be_saved() {
 
 // --- Files changed while Slate was closed ---------------------------------------------------
 
-/// Leaves unsaved text in Slate, closes it, then has another program do something to the file.
+const CHANGED: &str = "a.txt was changed by another program";
+
+/// Leaves unsaved text in Slate, closes it, then has another program do something to the file and
+/// starts Slate again.
 fn change_while_closed(name: &str, change: impl Fn(&Path)) -> (Place, PathBuf, Slate) {
     let place = Place::new(name);
     let file = place.file("a.txt", b"old");
@@ -464,7 +488,7 @@ fn change_while_closed(name: &str, change: impl Fn(&Path)) -> (Place, PathBuf, S
     slate.type_in(slate.editor(), "my ");
     slate.quit();
     change(&file);
-    let slate = place.start();
+    let slate = place.start_with(&[]);
     assert_eq!(slate.text(), "my old");
     (place, file, slate)
 }
@@ -474,31 +498,36 @@ fn by_another_program(file: &Path) {
 }
 
 #[test]
-fn a_file_changed_while_closed_is_asked_about_before_its_saved_over() {
-    const ASKED: &str = "a.txt was changed by another program";
+fn a_file_changed_while_closed_is_asked_about_until_its_answered() {
     let (place, file, slate) = change_while_closed("changed", by_another_program);
-    // Escape saves nothing, and the next save asks again.
-    for _ in 0..2 {
-        slate.save();
-        slate.answer(ASKED, None);
-        slate.settled();
-        assert_eq!(read(&file), "theirs, longer");
-        assert_eq!(slate.text(), "my old");
-    }
-    // Closing again without an answer doesn't forget that the file changed.
-    slate.quit();
-    let slate = place.start();
+    // The tab in front is asked about as Slate opens. Escape changes nothing.
+    slate.answer(CHANGED, None);
+    slate.ready();
+    // So saving asks again.
     slate.save();
-    slate.answer(ASKED, Some("Keep my changes"));
+    slate.answer(CHANGED, None);
+    slate.settled();
+    assert_eq!(read(&file), "theirs, longer");
+    assert_eq!(slate.text(), "my old");
+    // Nor does closing forget that the file changed.
+    slate.quit();
+    let slate = place.start_with(&[]);
+    slate.answer(CHANGED, Some("Keep my changes"));
+    slate.ready();
+    assert_eq!(slate.text(), "my old");
+    assert_eq!(read(&file), "theirs, longer", "keeping changes isn't saving them");
+    slate.save();
     slate.settled();
     assert_eq!(read(&file), "my old");
     slate.quit();
-    drop(place);
+    assert_eq!(place.backups(), 0);
+}
 
+#[test]
+fn a_file_changed_while_closed_can_be_reloaded() {
     let (place, file, slate) = change_while_closed("reload", by_another_program);
-    slate.save();
-    slate.answer(ASKED, Some("Reload"));
-    slate.settled();
+    slate.answer(CHANGED, Some("Reload"));
+    slate.ready();
     assert_eq!(slate.text(), "theirs, longer");
     assert_eq!(read(&file), "theirs, longer");
     slate.quit();
@@ -508,15 +537,28 @@ fn a_file_changed_while_closed_is_asked_about_before_its_saved_over() {
 #[test]
 fn a_change_of_the_same_length_is_noticed() {
     let (_place, file, slate) = change_while_closed("samelength", |file| std::fs::write(file, "new").unwrap());
-    slate.save();
-    slate.answer("was changed by another program", None);
-    slate.settled();
+    slate.answer(CHANGED, None);
+    slate.ready();
     assert_eq!(read(&file), "new");
+}
+
+#[test]
+fn a_file_changed_while_its_being_opened_is_read_again() {
+    let place = Place::new("opening");
+    let file = place.file("a.txt", b"one\0two");
+    place.session(Vec::new());
+    let slate = place.start_with(&[&file]);
+    slate.expect_question("doesn't look like text");
+    by_another_program(&file);
+    slate.answer("doesn't look like text", Some("Open anyway"));
+    slate.ready();
+    assert_eq!(slate.text(), "theirs, longer");
 }
 
 #[test]
 fn a_file_deleted_while_closed_is_put_back_by_saving() {
     let (_place, file, slate) = change_while_closed("deleted", |file| std::fs::remove_file(file).unwrap());
+    slate.ready();
     slate.save();
     slate.settled();
     assert_eq!(read(&file), "my old");
@@ -591,12 +633,12 @@ fn saving_as_utf8_is_asked_first() {
     slate.expect_question(ASKED);
     by_another_program(&file);
     slate.answer(ASKED, Some("Save as UTF-8"));
-    slate.answer("was changed by another program", None);
+    slate.answer(CHANGED, None);
     slate.settled();
     assert_eq!(read(&file), "theirs, longer");
 
     slate.save();
-    slate.answer("was changed by another program", Some("Keep my changes"));
+    slate.answer(CHANGED, Some("Keep my changes"));
     slate.answer(ASKED, Some("Save as UTF-8"));
     slate.settled();
     assert_eq!(read(&file), "\u{2192} caf\u{e9}\r\n");
