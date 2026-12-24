@@ -531,9 +531,15 @@ fn style_line(styler: &mut Styler, tom: &ITextDocument, start: i32, line: &str, 
             return;
         }
         for_runs(tom, start, start + length, |_, _, font| {
-            if is_mono(font) {
+            let face = font.GetName().map(|name| name.to_string()).unwrap_or_default();
+            if face == gfx::mono_face() {
                 let _ = font.SetBackColor(back(Some(theme.code_back())));
                 let _ = font.SetSize(points * 0.92);
+            } else if face == gfx::box_face() && face != gfx::ui_face() {
+                // Text typed beside a task's box, or left when it stopped being one, takes after
+                // the box. The box itself gets its face back below.
+                let _ = font.SetName(&BSTR::from(gfx::ui_face()));
+                let _ = font.SetSpacing(0.0);
             }
         });
         if block == Block::Text {
@@ -548,6 +554,10 @@ fn style_line(styler: &mut Styler, tom: &ITextDocument, start: i32, line: &str, 
                     let _ = font.SetStrikeThrough(tomFalse.0);
                 }
                 if matches!(item.kind, rt::ItemKind::Task { .. }) {
+                    if let Some(font) = font_of(at(item.indent), at(item.indent + 1)) {
+                        let _ = font.SetName(&BSTR::from(gfx::box_face()));
+                        let _ = font.SetSpacing(points * 0.12);
+                    }
                     if let Some(font) = font_of(at(item.content), start + length) {
                         let _ = font.SetStrikeThrough(if done { tomTrue.0 } else { tomFalse.0 });
                         if done {
