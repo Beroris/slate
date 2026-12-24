@@ -44,7 +44,7 @@ they are. The Windows layer is the only part that knows about RichEdit or GDI.
 | `syntax` | A small hand-written scanner per language family (C-like, Python, shell, SQL, JSON, YAML, INI and TOML, XML and HTML, CSS, CSV, logs). It has no regex or grammar files, and lines over 4,000 characters stay plain. |
 | `text_file` | Reads bytes as text and writes it back: BOM sniffing, UTF-16 without a BOM, valid UTF-8, then Windows-1252. It remembers the encoding and line endings, flags mixed endings, binary-looking content and lossy reads, and refuses to write a character the encoding can't hold. |
 | `preview` | Turns a Markdown file into the page its preview shows, each block marked with the line of text it came from, and holds the policy that keeps that page from running anything. |
-| `settings` | One JSON file. Anything missing or broken falls back to its default. It also holds the session (open tabs, with hot-exit backups). |
+| `settings` | One JSON file. Anything missing falls back to its default. A damaged file is copied to `settings.damaged.json`, and every backup opens as a draft, since nothing says whose they are any more. It also holds the session (open tabs, with hot-exit backups). |
 
 ### slate-data
 
@@ -67,7 +67,7 @@ nothing when the body hasn't changed.
 | `app/page.rs` | The settings page, painted in place of the window's contents while it's open: a rail of four pages (General, Editor, Windows, About) like the suite's other apps, and plain rows split by hairlines. |
 | `app.rs` | The main window. It paints the sidebar, tab strip, find bar and empty state into one buffer. Its child windows are only the text fields and the documents. It handles menus, shortcuts, the session, hot exit and changes on disk. |
 | `doc.rs` | One tab: a child window holding a RichEdit, a line-number gutter and a status bar. It's either a note or a file. |
-| `saver.rs` | Saves notes on their own thread, with their own SQLite connection, so typing never waits on the disk. Several queued saves of one note collapse to the newest. |
+| `saver.rs` | Saves notes on their own thread, with their own SQLite connection, so typing never waits on the disk. Several queued saves of one note collapse to the newest. A save that fails is tried again every 3 seconds. |
 | `update.rs` | New versions from GitHub releases: a daily look, a checked download, and Setup's update mode or a swapped portable exe (see "Updating"). |
 | `menu.rs` | Slate's own menus, submenus and drop-down lists: rounded panels that never take the focus, hold the mouse and run their own message loop until something's chosen. |
 | `dialog.rs` | Slate's own questions and messages, in place of Windows' message boxes, and silent. |
@@ -75,7 +75,7 @@ nothing when the body hasn't changed.
 | `text.rs` | Draws the interface's text with DirectWrite, with Geist read from memory at any weight. GDI is the fallback. |
 | `file_icon.rs` | Which page icon (light or dark) text files get in File Explorer: the "Dark file icons" setting rewrites the file type's DefaultIcon. |
 | `startup.rs` | "Start Slate when I sign in": the Run-key value the installer's option writes too. |
-| `files.rs` | Safe writes (a temp file beside the target, then `ReplaceFileW`), the open and save dialogs, and dropped files. |
+| `files.rs` | Safe writes (a temp file beside the target, flushed to the disk, then `ReplaceFileW`), the open and save dialogs, and dropped files. |
 | `gfx.rs`, `theme.rs` | Fonts (Geist built in, privately loaded), colours, smooth shapes and icons through GDI+, and double-buffered painting. |
 
 ## Decisions
