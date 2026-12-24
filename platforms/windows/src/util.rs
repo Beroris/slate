@@ -99,9 +99,28 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(content)?;
-    file.sync_all()?;
+    flush(&file)?;
     drop(file);
     std::fs::rename(&tmp, path)
+}
+
+/// Waits until a file's content is on the disk. Some network and virtual drives have no way to
+/// ask for that, which is no reason not to save there.
+pub fn flush(file: &std::fs::File) -> std::io::Result<()> {
+    const INVALID_FUNCTION: i32 = 1;
+    const NOT_SUPPORTED: i32 = 50;
+    match file.sync_all() {
+        Err(error) if matches!(error.raw_os_error(), Some(INVALID_FUNCTION | NOT_SUPPORTED)) => Ok(()),
+        result => result,
+    }
+}
+
+/// A full path as people write it, without the prefix Windows puts in front.
+pub fn plain_path(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_string(),
+    }
 }
 
 pub fn file_name(path: &str) -> String {
@@ -133,4 +152,16 @@ pub fn since_process_start() -> Option<f64> {
     let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime() };
     let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
     Some(ticks(now).saturating_sub(ticks(created)) as f64 / 10.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_paths_read_as_people_write_them() {
+        assert_eq!(plain_path(r"\\?\C:\notes\a.txt"), r"C:\notes\a.txt");
+        assert_eq!(plain_path(r"\\?\UNC\nas\share\a.txt"), r"\\nas\share\a.txt");
+        assert_eq!(plain_path(r"\\nas\share\a.txt"), r"\\nas\share\a.txt");
+    }
 }

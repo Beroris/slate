@@ -12,7 +12,7 @@
 //! files, the encoding, line endings, language and indentation, each of which can be clicked.
 
 use crate::gfx::{self, Rgb};
-use crate::saver::{SaveReq, WM_NOTE_SAVED};
+use crate::saver::{SaveQueue, WM_NOTE_SAVED};
 use crate::theme::Theme;
 use crate::util::{SendHwnd, key_held, scale, wide};
 use slate_core::markdown::{self as md, Look, Tone};
@@ -22,7 +22,6 @@ use slate_core::syntax::{self, Language};
 use slate_core::text_file::{self, Decoded, Encoding, LineEnding};
 use slate_core::vim_text::{Buffer, Env, Key, Mode, Place, Request, Vim};
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
 use std::time::{Instant, SystemTime};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -42,8 +41,6 @@ use windows::core::{BSTR, Interface, PCWSTR, w};
 const TIMER_AUTOSAVE: usize = 1;
 const TIMER_STYLE: usize = 2;
 const TIMER_RESTYLE: usize = 3;
-/// How long after a note couldn't be saved it's tried again.
-const RETRY_MS: u32 = 3_000;
 const AUTOSAVE_MS: u32 = 400;
 /// Restyles the lines that changed, once the change that's going on is finished.
 const WM_DOC_RESTYLE: u32 = WM_APP + 41;
@@ -95,7 +92,7 @@ impl Default for FileFacts {
 
 pub struct Context {
     pub main: HWND,
-    pub saver: Sender<SaveReq>,
+    pub saver: SaveQueue,
     pub theme: Theme,
     pub settings: Settings,
 }
@@ -144,7 +141,7 @@ struct Doc {
     original_edit_proc: isize,
     self_handle: SendHwnd,
     main: HWND,
-    saver: Sender<SaveReq>,
+    saver: SaveQueue,
     theme: Theme,
     settings: Settings,
     tom: Option<ITextDocument>,
@@ -240,9 +237,8 @@ impl Doc {
         crate::util::trace_since("note read for saving", started);
         self.title = note_title(&body);
         self.save_state = SaveState::Saving;
-        if self.saver.send(SaveReq::Note { id, body, doc: self.self_handle }).is_err() {
+        if !self.saver.save(id, body, self.self_handle) {
             self.save_state = SaveState::Failed;
-            self.dirty = true;
         }
         self.tell_main();
     }
@@ -3105,16 +3101,8 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             }
             WM_NOTE_SAVED => {
                 if let Some(state) = doc_state(hwnd) {
-                    if wparam.0 != 0 {
-                        if state.save_state == SaveState::Saving {
-                            state.save_state = SaveState::Saved;
-                        }
-                    } else {
-                        state.save_state = SaveState::Failed;
-                        state.dirty = true;
-                        // Typing on tries again sooner.
-                        let _ = SetTimer(Some(hwnd), TIMER_AUTOSAVE, RETRY_MS, None);
-                    }
+                    // After a failure the saver keeps trying, and says when it worked.
+                    state.save_state = if wparam.0 != 0 { SaveState::Saved } else { SaveState::Failed };
                     state.tell_main();
                     refresh_status(hwnd);
                 }
@@ -3169,11 +3157,33 @@ fn reset_fonts(state: &mut Doc) {
     let size = state.text_size() as i32;
     state.font = gfx::create_font(face, scale(size, dpi), 400);
     state.gutter_font = gfx::create_font(gfx::mono_face(), scale(state.settings.code_text_size as i32, dpi), 400);
-    unsafe {
-        SendMessageW(state.edit, WM_SETFONT, Some(WPARAM(state.font.0 as usize)), Some(LPARAM(0)));
-    }
-    set_default_format(state);
+    keeping_formatting(state, |state| {
+        unsafe {
+            SendMessageW(state.edit, WM_SETFONT, Some(WPARAM(state.font.0 as usize)), Some(LPARAM(0)));
+        }
+        set_default_format(state);
+    });
     state.styler.clear();
+}
+
+/// Makes a change that resets how all the text looks, then puts back a formatted note's bold,
+/// italic, strikethrough and code. The note is saved from what the control holds, so without
+/// this they'd be gone from the note too. None of it can be undone or counts as an edit.
+fn keeping_formatting(state: &mut Doc, change: impl FnOnce(&Doc)) {
+    let lines = if state.formatted { read_lines(state) } else { Vec::new() };
+    let styling = std::mem::replace(&mut state.styling, true);
+    let tom = state.tom.clone();
+    unsafe {
+        if let Some(tom) = tom.as_ref() {
+            let _ = tom.Undo(tomSuspend.0);
+        }
+        change(state);
+        if let Some(tom) = tom.as_ref() {
+            apply_lines(tom, 0, &lines, true);
+            let _ = tom.Undo(tomResume.0);
+        }
+    }
+    state.styling = styling;
 }
 
 /// What text looks like before it's styled, and what typing into an empty document gives.
@@ -3583,9 +3593,7 @@ pub fn set_theme(hwnd: HWND, theme: Theme) {
     let Some(state) = doc_state(hwnd) else { return };
     state.theme = theme;
     // New colours aren't an edit: the file is no more unsaved than it was.
-    state.styling = true;
-    set_default_format(state);
-    state.styling = false;
+    keeping_formatting(state, set_default_format);
     state.styler.clear();
     state.pending.clear();
     restyle(hwnd, true);
@@ -3852,5 +3860,66 @@ mod tests {
         assert_eq!(vim_key_for(0x52, false), None);
         assert_eq!(vim_key_for(VK_OEM_4.0, true), Some(Key::Esc));
     }
-}
 
+    /// A document with a real text control in it, in a window nobody sees.
+    fn open(kind: Kind, content: Content) -> (HWND, crate::saver::Saver) {
+        use slate_core::settings::ThemeChoice;
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), w!(""), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap();
+            let dir = std::env::temp_dir().join(format!("slate-doc-{}", std::process::id()));
+            let saver = crate::saver::Saver::start(dir.join("missing").join("slate.db"), dir.join("backups"), crate::util::SendHwnd::new(HWND::default()));
+            let context = Context { main: parent, saver: saver.queue.clone(), theme: Theme::pick(ThemeChoice::Light), settings: Settings::default() };
+            (create(parent, &context, kind, content).unwrap(), saver)
+        }
+    }
+
+    const FORMATTED: &str = "# A title\n\nSome **bold**, *italic*, ~~struck~~ and `code`.\n\n- [ ] To do, **soon**\n- [x] Done\n\n> A quote with *stress*\n\n```\nlet a = 1;\n```";
+
+    #[test]
+    fn a_new_look_leaves_the_notes_formatting_alone() {
+        use slate_core::settings::ThemeChoice;
+        let (doc, mut saver) = open(Kind::Note { id: 1 }, Content::Note(FORMATTED));
+        assert_eq!(content(doc), FORMATTED, "as opened");
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            set_theme(doc, Theme::pick(choice));
+            assert_eq!(content(doc), FORMATTED, "after changing the theme");
+        }
+        let larger = Settings { note_text_size: 22, ..Settings::default() };
+        apply_settings(doc, &larger);
+        assert_eq!(content(doc), FORMATTED, "after changing the text size");
+        dpi_changed(doc);
+        assert_eq!(content(doc), FORMATTED, "after moving to another screen");
+        // Nor does undo bring back the moment in between.
+        unsafe {
+            SendMessageW(edit_of(doc).unwrap(), EM_UNDO, None, None);
+        }
+        assert_eq!(content(doc), FORMATTED, "after undo");
+        assert!(!is_dirty(doc), "a new look isn't an edit");
+        saver.finish();
+    }
+
+    #[test]
+    fn typing_keeps_the_rest_of_the_note() {
+        let (doc, mut saver) = open(Kind::Note { id: 1 }, Content::Note(FORMATTED));
+        let edit = edit_of(doc).unwrap();
+        // At the end of the ticked task, whose box has a typeface of its own.
+        let text = read_text(edit);
+        let mut at = 0;
+        for line in text.split('\n') {
+            at += units(line) + 1;
+            if line.ends_with("Done") {
+                break;
+            }
+        }
+        set_sel(edit, at - 1, at - 1);
+        for c in " it".chars() {
+            unsafe {
+                SendMessageW(edit, WM_CHAR, Some(WPARAM(c as usize)), Some(LPARAM(1)));
+            }
+            restyle(doc, false);
+        }
+        assert_eq!(content(doc), FORMATTED.replace("Done", "Done it"));
+        saver.finish();
+    }
+}

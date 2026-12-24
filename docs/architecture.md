@@ -75,7 +75,7 @@ nothing when the body hasn't changed.
 | `text.rs` | Draws the interface's text with DirectWrite, with Geist read from memory at any weight. GDI is the fallback. |
 | `file_icon.rs` | Which page icon (light or dark) text files get in File Explorer: the "Dark file icons" setting rewrites the file type's DefaultIcon. |
 | `startup.rs` | "Start Slate when I sign in": the Run-key value the installer's option writes too. |
-| `files.rs` | Safe writes (a temp file beside the target, flushed to the disk, then `ReplaceFileW`), the open and save dialogs, and dropped files. |
+| `files.rs` | Safe writes (a temp file beside the target, flushed to the disk, then `ReplaceFileW`; if the target ends up damaged, the temp file stays and the error names it), the open and save dialogs, and dropped files. |
 | `gfx.rs`, `theme.rs` | Fonts (Geist built in, privately loaded), colours, smooth shapes and icons through GDI+, and double-buffered painting. |
 
 ## Decisions
@@ -102,12 +102,17 @@ also written every 15 seconds while there are unsaved changes, so a crash loses 
 a single tab with unsaved changes asks.
 
 A note whose save fails is tried again every 3 seconds, even after its tab has closed. If it still
-can't be saved when Slate closes, its text goes to `backups\` too. Slate never sweeps that folder:
+can't be saved when Slate closes, its text goes to `backups\` too. Only if that fails as well does
+Slate ask before closing. Slate never sweeps that folder:
 at the next start, any backup the session doesn't mention opens as a draft.
 
-**Changes on disk.** When Slate is switched back to, or a tab is chosen, the file's modified time and
+**Changes on disk.** When Slate is switched back to, a tab is chosen or a file is saved, the file's modified time and
 size are checked. A tab with no unsaved changes reloads quietly. One with changes asks, defaulting
 to keeping yours. A file that's been deleted stays open, marked unsaved.
+
+**The control holds the formatting.** A formatted note is saved from what its text control shows, so
+anything that resets the look of all the text (theme, text size, screen scale) must go through
+`keeping_formatting`, or bold, italic and code are lost from the note itself.
 
 **Saving keeps what was there.** Saving keeps the file's encoding, BOM and line endings, which can be
 changed from the status bar. If Windows-1252 can't hold a character, Slate offers UTF-8 instead.

@@ -1,11 +1,11 @@
 //! Files on disk: writing them safely, the open and save dialogs, and dropped files.
 
-use crate::util::wide;
+use crate::util::{flush, plain_path, wide};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{Error, ErrorKind, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 use windows::core::PCWSTR;
@@ -15,37 +15,79 @@ use windows::core::PCWSTR;
 /// permissions. Only where no file can be made beside it, or the swap is refused, such as in a
 /// folder that can't be written to or on some network drives, is the file itself written over.
 pub fn write_replacing(path: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let target = Path::new(path);
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = target.with_file_name(format!(".{name}.slate-{}.tmp", std::process::id()));
-    let Ok(file) = File::create(&temp) else {
-        return write_over(target, bytes);
+    let mut target = PathBuf::from(path);
+    // A link stays a link: the file it leads to is the one replaced.
+    if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_symlink()) {
+        target = std::fs::canonicalize(&target)?;
+    }
+    replace(&target, bytes, &Steps { make: &make_beside, write: &|file, bytes| file.write_all(bytes), swap: &swap_in })
+}
+
+/// The steps that can fail, so tests can make them.
+struct Steps<'a> {
+    make: &'a dyn Fn(&Path) -> std::io::Result<(File, PathBuf)>,
+    write: &'a dyn Fn(&mut File, &[u8]) -> std::io::Result<()>,
+    swap: &'a dyn Fn(&Path, &Path) -> bool,
+}
+
+/// How writing over a file in place went wrong.
+enum Failure {
+    /// The file still has its old text.
+    Kept(std::io::Error),
+    /// The old text couldn't be put back.
+    Damaged(std::io::Error),
+}
+
+fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
+    let Ok((mut file, temp)) = (steps.make)(target) else {
+        return write_over(target, bytes, steps).map_err(|failure| match failure {
+            Failure::Kept(error) => error,
+            Failure::Damaged(error) => Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this tab open and save it somewhere else.")),
+        });
     };
     // A full disk, most often. Writing over the file itself would then lose the old text too.
-    if let Err(error) = fill(file, bytes) {
+    if let Err(error) = (steps.write)(&mut file, bytes).and_then(|()| flush(&file)) {
+        drop(file);
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
-    if swap_in(target, &temp) {
+    drop(file);
+    if (steps.swap)(target, &temp) {
         return Ok(());
     }
-    if !target.exists() {
+    // From here the copy is the only whole one if anything else goes wrong, so it's removed only
+    // once the target is known to be whole.
+    let kept = |error: Error| Error::new(error.kind(), format!("{error}\n\nThe new text is in {}", plain_path(&temp.to_string_lossy())));
+    if matches!(target.try_exists(), Ok(false)) {
         // The swap took the old file away and stopped there. The new one is whole: it goes in.
-        if std::fs::rename(&temp, target).is_ok() {
-            return Ok(());
-        }
-        return Err(std::io::Error::other(format!("The new text is in {}", temp.display())));
+        return std::fs::rename(&temp, target).map_err(kept);
     }
-    let written = write_over(target, bytes);
-    let _ = std::fs::remove_file(&temp);
-    written
+    match write_over(target, bytes, steps) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temp);
+            Ok(())
+        }
+        Err(Failure::Kept(error)) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+        Err(Failure::Damaged(error)) => Err(kept(error)),
+    }
 }
 
-/// Writes everything and waits until it's on the disk, so the swap never puts in a file whose
-/// text hadn't got there when the power went.
-fn fill(mut file: File, bytes: &[u8]) -> std::io::Result<()> {
-    file.write_all(bytes)?;
-    file.sync_all()
+/// Makes a new file beside `target`. It never takes the place of one that's there, which may be
+/// what an earlier save left as the only whole copy.
+fn make_beside(target: &Path) -> std::io::Result<(File, PathBuf)> {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut result = Err(Error::other("no name left"));
+    for n in 0..100 {
+        let temp = target.with_file_name(format!(".{name}.slate-{}-{n}.tmp", std::process::id()));
+        result = OpenOptions::new().write(true).create_new(true).open(&temp).map(|file| (file, temp));
+        if !matches!(&result, Err(error) if error.kind() == ErrorKind::AlreadyExists) {
+            break;
+        }
+    }
+    result
 }
 
 fn swap_in(target: &Path, temp: &Path) -> bool {
@@ -54,35 +96,40 @@ fn swap_in(target: &Path, temp: &Path) -> bool {
         if target.exists() {
             ReplaceFileW(PCWSTR(to.as_ptr()), PCWSTR(from.as_ptr()), PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None).is_ok()
         } else {
-            MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH).is_ok()
+            // Without replacing: if something is there after all, it isn't lost.
+            MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_WRITE_THROUGH).is_ok()
         }
     }
 }
 
 /// Writes over a file in place. The room is claimed before a byte of it changes, and if the
 /// writing fails the old text is put back.
-fn write_over(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if !target.exists() {
-        return fill(File::create(target)?, bytes);
+fn write_over(target: &Path, bytes: &[u8], steps: &Steps) -> Result<(), Failure> {
+    // Nothing there yet, so there's nothing to lose.
+    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(target) {
+        return (steps.write)(&mut file, bytes).and_then(|()| flush(&file)).map_err(|error| {
+            drop(file);
+            let _ = std::fs::remove_file(target);
+            Failure::Kept(error)
+        });
     }
-    let old = std::fs::read(target)?;
-    let mut file = OpenOptions::new().write(true).open(target)?;
-    let written = put(&mut file, old.len(), bytes, |file, bytes| file.write_all(bytes));
-    if written.is_err() {
-        let _ = put(&mut file, bytes.len(), &old, |file, bytes| file.write_all(bytes));
-    }
-    written
+    let old = std::fs::read(target).map_err(Failure::Kept)?;
+    let mut file = OpenOptions::new().write(true).open(target).map_err(Failure::Kept)?;
+    put(&mut file, old.len(), bytes, steps).map_err(|error| match put(&mut file, bytes.len().max(old.len()), &old, steps) {
+        Ok(()) => Failure::Kept(error),
+        Err(_) => Failure::Damaged(error),
+    })
 }
 
 /// Makes `file`, now `length` long, hold just `bytes`. It grows first and shrinks last.
-fn put(file: &mut File, length: usize, bytes: &[u8], write: impl Fn(&mut File, &[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
+fn put(file: &mut File, length: usize, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
     if bytes.len() > length {
         file.set_len(bytes.len() as u64)?;
     }
     file.seek(SeekFrom::Start(0))?;
-    write(file, bytes)?;
+    (steps.write)(file, bytes)?;
     file.set_len(bytes.len() as u64)?;
-    file.sync_all()
+    flush(file)
 }
 
 /// The files dropped on a window.
@@ -167,21 +214,83 @@ mod tests {
         dir
     }
 
-    fn temp_of(path: &Path) -> std::path::PathBuf {
-        path.with_file_name(format!(".{}.slate-{}.tmp", path.file_name().unwrap().to_string_lossy(), std::process::id()))
+    fn whole(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+        file.write_all(bytes)
+    }
+
+    /// Writes half of what it's given and stops, on the writes `fails` names, counting from 0.
+    fn stopping(fails: &'static [usize]) -> impl Fn(&mut File, &[u8]) -> std::io::Result<()> {
+        let count = std::cell::Cell::new(0);
+        move |file, bytes| {
+            let now = count.replace(count.get() + 1);
+            if !fails.contains(&now) {
+                return file.write_all(bytes);
+            }
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            Err(Error::other("the disk is full"))
+        }
+    }
+
+    fn refused(_: &Path) -> std::io::Result<(File, PathBuf)> {
+        Err(ErrorKind::PermissionDenied.into())
+    }
+
+    fn count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
     }
 
     #[test]
-    fn a_half_written_copy_from_a_crash_does_no_harm() {
-        let dir = folder("crash");
+    fn a_full_disk_leaves_the_old_file() {
+        let dir = folder("full");
         let path = dir.join("a.txt");
         std::fs::write(&path, b"the old text").unwrap();
-        // What a crash partway through a save leaves: the old file, and part of the new one.
-        std::fs::write(temp_of(&path), b"the ne").unwrap();
+        let steps = Steps { make: &make_beside, write: &stopping(&[0]), swap: &swap_in };
+        assert!(replace(&path, b"a new text", &steps).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"the old text");
-        write_replacing(&path.to_string_lossy(), b"the new text").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"the new text");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(count(&dir), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_swap_that_takes_the_old_file_away_puts_the_new_one_in() {
+        let dir = folder("took");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"the old text").unwrap();
+        let steps = Steps { make: &make_beside, write: &whole, swap: &|target, _| std::fs::remove_file(target).is_err() };
+        replace(&path, b"a new text", &steps).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a new text");
+        assert_eq!(count(&dir), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_is_the_only_whole_one_is_kept() {
+        let dir = folder("only");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"the old text").unwrap();
+        // The copy is written; writing over the file fails, and so does putting it back.
+        let steps = Steps { make: &make_beside, write: &stopping(&[1, 2]), swap: &|_, _| false };
+        let error = replace(&path, b"a new text", &steps).unwrap_err().to_string();
+        let copy = dir.join(format!(".a.txt.slate-{}-0.tmp", std::process::id()));
+        assert!(error.contains(&*copy.to_string_lossy()), "{error}");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"a new text");
+        // Another save that fails doesn't touch it.
+        let steps = Steps { make: &make_beside, write: &stopping(&[0]), swap: &swap_in };
+        assert!(replace(&path, b"newer", &steps).is_err());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"a new text");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writing_in_place_that_fails_puts_the_old_text_back() {
+        let dir = folder("halfway");
+        let path = dir.join("a.txt");
+        for (old, new) in [("the old text", "a new text that is longer"), ("the old text, longer", "new")] {
+            std::fs::write(&path, old).unwrap();
+            let steps = Steps { make: &refused, write: &stopping(&[0]), swap: &swap_in };
+            assert!(replace(&path, new.as_bytes(), &steps).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), old.as_bytes());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -189,10 +298,8 @@ mod tests {
     fn writes_in_place_where_no_copy_can_be_made() {
         let dir = folder("place");
         let path = dir.join("a.txt");
-        // A folder where the copy would go stops it being made.
-        std::fs::create_dir(temp_of(&path)).unwrap();
         for text in ["a first, longer text", "short", "", "longer once more"] {
-            write_replacing(&path.to_string_lossy(), text.as_bytes()).unwrap();
+            replace(&path, text.as_bytes(), &Steps { make: &refused, write: &whole, swap: &swap_in }).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -210,25 +317,6 @@ mod tests {
         drop(held);
         assert_eq!(std::fs::read(&path).unwrap(), b"the old text");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn writing_that_stops_halfway_can_be_put_back() {
-        let dir = folder("halfway");
-        let path = dir.join("a.txt");
-        for (old, new) in [("the old text", "a new text that is longer"), ("the old text, longer", "new")] {
-            std::fs::write(&path, old).unwrap();
-            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-            let stops = |file: &mut File, bytes: &[u8]| {
-                file.write_all(&bytes[..bytes.len() / 2])?;
-                Err(std::io::Error::other("stopped"))
-            };
-            assert!(put(&mut file, old.len(), new.as_bytes(), stops).is_err());
-            put(&mut file, new.len(), old.as_bytes(), |file, bytes| file.write_all(bytes)).unwrap();
-            drop(file);
-            assert_eq!(std::fs::read(&path).unwrap(), old.as_bytes());
-        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

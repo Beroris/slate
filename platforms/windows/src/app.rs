@@ -143,6 +143,10 @@ struct App {
     settings: Settings,
     /// The settings file as last written, so nothing is written while nothing changes.
     settings_written: std::cell::RefCell<String>,
+    /// There's a settings file that couldn't be read. It's copied before it's written over.
+    settings_unread: std::cell::Cell<bool>,
+    /// The last session is back. Until then, there's no session here to save over it.
+    restored: bool,
     theme: Theme,
     dpi: u32,
     fonts: Fonts,
@@ -276,7 +280,7 @@ impl App {
     }
 
     fn context(&self) -> doc::Context {
-        doc::Context { main: self.hwnd, saver: self.saver.tx.clone(), theme: self.theme, settings: self.settings.clone() }
+        doc::Context { main: self.hwnd, saver: self.saver.queue.clone(), theme: self.theme, settings: self.settings.clone() }
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -294,6 +298,12 @@ impl App {
             return;
         }
         let _ = std::fs::create_dir_all(&self.dir);
+        if self.settings_unread.get() {
+            match std::fs::copy(self.settings_path(), self.dir.join("settings.damaged.json")) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return,
+                _ => self.settings_unread.set(false),
+            }
+        }
         if util::write_atomic(&self.settings_path(), json.as_bytes()).is_ok() {
             *self.settings_written.borrow_mut() = json;
         }
@@ -1344,7 +1354,14 @@ fn open_note(state: &mut App, id: i64) -> Option<HWND> {
         activate(state, index);
         return state.current();
     }
-    let body = state.store.as_ref()?.note_body(id).ok()??;
+    // The saver may not have got to it yet. It's asked first: once it has nothing, the database
+    // has the newest text.
+    let waiting = state.saver.queue.waiting(id);
+    let stored = state.store.as_ref()?.note_body(id);
+    let body = match (waiting, stored) {
+        (Some(waiting), Ok(Some(_)) | Err(_)) => waiting.to_string(),
+        (_, stored) => stored.ok()??,
+    };
     let tab = doc::create(state.hwnd, &state.context(), Kind::Note { id }, Content::Note(&body))?;
     add_tab(state, tab);
     Some(tab)
@@ -1361,7 +1378,7 @@ const LARGEST_FILE: u64 = 512 * 1024 * 1024;
 
 /// Opens a file in a tab, or goes to its tab if it's open already.
 fn open_path(state: &mut App, path: &str, quiet: bool) -> Option<HWND> {
-    let path = std::fs::canonicalize(path).map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()).unwrap_or_else(|_| path.to_string());
+    let path = std::fs::canonicalize(path).map(|p| util::plain_path(&p.to_string_lossy())).unwrap_or_else(|_| path.to_string());
     if let Some(index) = find_tab(state, |tab| doc::file_path(tab).is_some_and(|p| p.eq_ignore_ascii_case(&path))) {
         activate(state, index);
         return state.current();
@@ -1434,6 +1451,17 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
                 false
             }
         };
+    }
+    // Changed by another program since it was read: that's asked about first.
+    if !save_as && doc::file_path(tab).is_some() {
+        let unsaved = doc::is_dirty(tab);
+        if !check_disk(state, tab) || !state.tabs.contains(&tab) {
+            return false;
+        }
+        if unsaved && !doc::is_dirty(tab) {
+            // Reloaded, so there's nothing left to save.
+            return true;
+        }
     }
     let mut path = if save_as || doc::file_path(tab).is_none() {
         let name = doc::file_path(tab).map(|p| util::file_name(&p)).unwrap_or_else(|| "Untitled.txt".to_string());
@@ -1654,8 +1682,10 @@ fn backup_name(state: &App, tab: HWND) -> String {
 }
 
 /// Writes unsaved files to the backups folder, so nothing's lost if Slate or Windows stops.
-fn back_up(state: &mut App) {
+/// Returns false if any couldn't be written.
+fn back_up(state: &mut App) -> bool {
     let dir = state.backups_dir();
+    let mut safe = true;
     for &tab in &state.tabs.clone() {
         if doc::note_id(tab).is_some() {
             continue;
@@ -1665,7 +1695,7 @@ fn back_up(state: &mut App) {
             continue;
         }
         let edits = doc::edits(tab);
-        if state.backups.get(&(tab.0 as isize)).is_some_and(|(done, _)| *done == edits) {
+        if state.backups.get(&(tab.0 as isize)).is_some_and(|(done, name)| *done == edits && dir.join(name).exists()) {
             continue;
         }
         let text = doc::content(tab);
@@ -1676,8 +1706,11 @@ fn back_up(state: &mut App) {
         let _ = std::fs::create_dir_all(&dir);
         if util::write_atomic(&dir.join(&name), text.as_bytes()).is_ok() {
             state.backups.insert(tab.0 as isize, (edits, name));
+        } else {
+            safe = false;
         }
     }
+    safe
 }
 
 fn forget_backup(state: &mut App, tab: HWND) {
@@ -1686,8 +1719,12 @@ fn forget_backup(state: &mut App, tab: HWND) {
     }
 }
 
-fn save_session(state: &mut App) {
-    back_up(state);
+/// Backs up unsaved files and notes which tabs are open. Returns false if a backup failed.
+fn save_session(state: &mut App) -> bool {
+    if !state.restored {
+        return true;
+    }
+    let safe = back_up(state);
     let tabs: Vec<SessionTab> = state.tabs.iter().filter_map(|&tab| session_entry(state, tab)).collect();
     // The active tab, counted among the tabs that are kept.
     let active = state.active.map(|a| state.tabs[..a].iter().filter(|&&t| session_entry(state, t).is_some()).count()).unwrap_or(0);
@@ -1698,10 +1735,13 @@ fn save_session(state: &mut App) {
         state.settings.window = Some(WindowPlace { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 });
     }
     state.save_settings();
+    safe
 }
 
 /// Saves every note, backs up every unsaved file and remembers the tabs, so closing never asks.
-fn shut_down(state: &mut App) {
+/// Saves everything before Slate closes. Returns false if there's text that couldn't be put
+/// anywhere, which closing would lose.
+fn save_everything(state: &mut App) -> bool {
     for &tab in &state.tabs {
         if let Some(id) = doc::note_id(tab) {
             doc::flush_note(tab);
@@ -1712,8 +1752,10 @@ fn shut_down(state: &mut App) {
             }
         }
     }
-    save_session(state);
-    state.saver.finish();
+    // Written even if nothing changed: the file may have gone since.
+    state.settings_written.borrow_mut().clear();
+    let backed_up = save_session(state);
+    state.saver.settle() && backed_up
     // Closing a tab or saving its file removes its backup. Any other is somebody's text, and
     // opens as a draft next time.
 }
@@ -2322,6 +2364,10 @@ fn note_menu(state: &mut App, note: NoteSummary, x: i32, y: i32) {
             let _ = store.set_pinned(note.id, !note.pinned);
         }
         DUPLICATE => {
+            if let Some(tab) = find_tab(state, |tab| doc::note_id(tab) == Some(note.id)).and_then(|index| state.tabs.get(index)) {
+                doc::flush_note(*tab);
+            }
+            state.saver.catch_up();
             if let Ok(Some(copy)) = store.duplicate_note(note.id) {
                 refresh_notes(state);
                 open_note(state, copy);
@@ -2900,10 +2946,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                 click(state, util::loword(lparam.0), util::hiword(lparam.0));
                 LRESULT(0)
             }
-            // The second press of a quick pair: Next, Next steps twice.
+            // The second press of a quick pair: Next, Next steps twice. Other buttons do their
+            // thing once.
             WM_LBUTTONDBLCLK => {
                 let (x, y) = (util::loword(lparam.0), util::hiword(lparam.0));
-                if state.page.is_none() && state.buttons.iter().any(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                if state.page.is_none() && state.buttons.iter().any(|(r, b)| matches!(b, Button::Previous | Button::Next) && x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
                     click(state, x, y);
                 }
                 LRESULT(0)
@@ -2929,6 +2976,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
             }
             // Something else took the mouse, such as a dialog or Alt+Tab.
             WM_CAPTURECHANGED => {
+                state.resizing = false;
                 if state.pressed.take().is_some() | state.thumb_grab.take().is_some() {
                     invalidate(hwnd);
                 }
@@ -3158,14 +3206,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                     let _ = PostMessageW(Some(hwnd), message_id, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
-                shut_down(state);
+                if !save_everything(state) {
+                    let question = "Some of your text couldn't be saved.\n\nThe disk may be full. Slate can stay open while you make room, or while you copy the text somewhere else.";
+                    if crate::dialog::confirm(hwnd, question, "Close and lose it", "Keep open", true) {
+                        state.saver.finish();
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                state.saver.finish();
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    shut_down(state);
+                    save_everything(state);
+                    state.saver.finish();
                 }
                 LRESULT(0)
             }
@@ -3205,14 +3262,22 @@ fn initial_place(settings: &Settings) -> (i32, i32, i32, i32, bool) {
     (CW_USEDEFAULT, CW_USEDEFAULT, 1180, 780, false)
 }
 
-/// The settings, or the defaults. A damaged file is kept as `settings.damaged.json`.
-fn read_settings(dir: &std::path::Path) -> Settings {
+/// The settings, or the defaults and true if there's a file that couldn't be read.
+fn read_settings(dir: &std::path::Path) -> (Settings, bool) {
     let path = dir.join("settings.json");
-    let Ok(bytes) = std::fs::read(&path) else { return Settings::default() };
-    std::str::from_utf8(&bytes).ok().and_then(Settings::read).unwrap_or_else(|| {
-        let _ = std::fs::copy(&path, dir.join("settings.damaged.json"));
-        Settings::default()
-    })
+    // Something else may have it open for a moment, such as a virus scanner or a sync program.
+    for _ in 0..10 {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let settings = std::str::from_utf8(&bytes).ok().and_then(Settings::read);
+                let damaged = settings.is_none();
+                return (settings.unwrap_or_default(), damaged);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), false),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    (Settings::default(), true)
 }
 
 /// Makes the main window, opens the notes and brings back the last session.
@@ -3220,7 +3285,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
     let started = std::time::Instant::now();
     let dir = util::data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let settings = read_settings(&dir);
+    let (settings, unread) = read_settings(&dir);
     let database = dir.join("slate.db");
     let store = Store::open(&database);
     let store_error = store.as_ref().err().map(|e| e.to_string());
@@ -3300,6 +3365,8 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             page: None,
             settings,
             settings_written: Default::default(),
+            settings_unread: std::cell::Cell::new(unread),
+            restored: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let state = app()?;
@@ -3314,6 +3381,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
         }
         restore_session(state);
         rescue_backups(state);
+        state.restored = true;
         for file in files {
             open_path(state, file, false);
         }
