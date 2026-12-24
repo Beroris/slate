@@ -277,10 +277,85 @@ enum Carry {
     BlockComment,
     /// A string that runs past the line's end: its quote, and whether it's tripled.
     Str(char, bool),
+    /// A raw string, where a backslash is only a backslash.
+    Raw(RawEnd),
     /// XML: inside `<!-- -->`.
     XmlComment,
     /// XML: inside a tag, between its name and `>`.
     XmlTag,
+}
+
+/// What closes a raw string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawEnd {
+    /// Rust's `"##`, with as many hashes as opened it.
+    Hashes(usize),
+    /// C#'s `"""`, with as many quotes as opened it.
+    Quotes(usize),
+    /// C#'s `@"..."`, where `""` is a quote inside.
+    Verbatim,
+    /// C++'s `)name"`, the name being up to 16 characters.
+    Named([char; 16], usize),
+}
+
+impl RawEnd {
+    /// The raw string opening at `at`, and where its inside starts.
+    fn opening(chars: &[char], at: usize, spec: &Spec) -> Option<(RawEnd, usize)> {
+        // Asked about every character, so most are turned away here.
+        if !matches!(chars[at], 'r' | 'b' | 'c' | 'R' | 'L' | 'u' | 'U' | '@' | '$' | '"') || at > 0 && is_word(chars[at - 1]) {
+            return None;
+        }
+        let count = |from: usize, wanted: char| chars[from.min(chars.len())..].iter().take_while(|c| **c == wanted).count();
+        if spec.keywords == RUST_KEYWORDS {
+            let r = at + matches!(chars[at], 'b' | 'c') as usize;
+            let hashes = count(r + 1, '#');
+            let quote = r + 1 + hashes;
+            return (chars.get(r) == Some(&'r') && chars.get(quote) == Some(&'"')).then_some((RawEnd::Hashes(hashes), quote + 1));
+        }
+        if spec.keywords == CSHARP_KEYWORDS {
+            let dollars = count(at, '$');
+            let quotes = count(at + dollars, '"');
+            if quotes >= 3 {
+                return Some((RawEnd::Quotes(quotes), at + dollars + quotes));
+            }
+            return ["@\"", "$@\"", "@$\""].iter().find(|open| starts_with_at(chars, at, open, false)).map(|open| (RawEnd::Verbatim, at + open.len()));
+        }
+        if spec.keywords == C_KEYWORDS {
+            let open = ["R\"", "LR\"", "uR\"", "UR\"", "u8R\""].iter().find(|open| starts_with_at(chars, at, open, false))?;
+            let from = at + open.len();
+            let length = chars[from..].iter().take(17).position(|c| *c == '(')?;
+            let mut name = ['\0'; 16];
+            name[..length].copy_from_slice(&chars[from..from + length]);
+            return Some((RawEnd::Named(name, length), from + length + 1));
+        }
+        None
+    }
+
+    /// Just past the string's end, if it ends on this line.
+    fn find(self, chars: &[char], from: usize) -> Option<usize> {
+        let mut index = from;
+        while index < chars.len() {
+            let rest = &chars[index + 1..];
+            let run = |wanted: char| rest.iter().take_while(|c| **c == wanted).count();
+            match (self, chars[index]) {
+                (RawEnd::Hashes(hashes), '"') if run('#') >= hashes => return Some(index + 1 + hashes),
+                (RawEnd::Quotes(quotes), '"') => {
+                    let found = 1 + run('"');
+                    if found >= quotes {
+                        return Some(index + found);
+                    }
+                    index += found;
+                    continue;
+                }
+                (RawEnd::Verbatim, '"') if run('"') == 0 => return Some(index + 1),
+                (RawEnd::Verbatim, '"') => index += 1,
+                (RawEnd::Named(name, length), ')') if rest.starts_with(&name[..length]) && rest.get(length) == Some(&'"') => return Some(index + length + 2),
+                _ => {}
+            }
+            index += 1;
+        }
+        None
+    }
 }
 
 /// Colours every line of `text`, split on `\n`.
@@ -403,6 +478,8 @@ fn string_end(chars: &[char], at: usize, quote: char, triple: bool, escapes: boo
 
 fn scan_code(chars: &[char], out: &mut Painter, spec: &Spec, carry: &mut Carry) {
     let mut index = 0;
+    // Go's backtick strings are raw.
+    let escapes = |quote: char| quote != '`' || spec.keywords != GO_KEYWORDS;
     // Carry on with a comment or string from the line before.
     match *carry {
         Carry::BlockComment => {
@@ -419,7 +496,18 @@ fn scan_code(chars: &[char], out: &mut Painter, spec: &Spec, carry: &mut Carry) 
                 }
             }
         }
-        Carry::Str(quote, triple) => match string_end(chars, 0, quote, triple, true) {
+        Carry::Raw(raw) => match raw.find(chars, 0) {
+            Some(end) => {
+                out.paint(0, end, Tone::Str);
+                index = end;
+                *carry = Carry::None;
+            }
+            None => {
+                out.paint(0, chars.len(), Tone::Str);
+                return;
+            }
+        },
+        Carry::Str(quote, triple) => match string_end(chars, 0, quote, triple, escapes(quote)) {
             Some(end) => {
                 out.paint(0, end, Tone::Str);
                 index = end;
@@ -457,6 +545,16 @@ fn scan_code(chars: &[char], out: &mut Painter, spec: &Spec, carry: &mut Carry) 
                 }
             }
         }
+        if let Some((raw, from)) = RawEnd::opening(chars, index, spec) {
+            let end = raw.find(chars, from);
+            out.paint(index, end.unwrap_or(chars.len()), Tone::Str);
+            let Some(end) = end else {
+                *carry = Carry::Raw(raw);
+                return;
+            };
+            index = end;
+            continue;
+        }
         if spec.quotes.contains(&c) {
             // An apostrophe inside a word, or Rust's lifetimes, isn't a string.
             let lifetime = c == '\'' && chars.get(index + 2) != Some(&'\'') && chars.get(index + 1).is_some_and(|n| is_word(*n)) && chars.get(index + 3) != Some(&'\'');
@@ -464,7 +562,7 @@ fn scan_code(chars: &[char], out: &mut Painter, spec: &Spec, carry: &mut Carry) 
             if !(lifetime && spec.keywords == RUST_KEYWORDS) && !inside_word {
                 let triple = spec.triple_quotes && chars.get(index + 1) == Some(&c) && chars.get(index + 2) == Some(&c);
                 let from = if triple { index + 3 } else { index + 1 };
-                match string_end(chars, from, c, triple, true) {
+                match string_end(chars, from, c, triple, escapes(c)) {
                     Some(end) => {
                         out.paint(index, end, Tone::Str);
                         index = end;
@@ -985,6 +1083,30 @@ mod tests {
         let t = tones(Language::C, "a /* one\ntwo */ b");
         assert_eq!(t[0], "ttcccccc");
         assert_eq!(t[1], "cccccctt");
+    }
+
+    #[test]
+    fn raw_strings_carry_until_their_own_end() {
+        // Every character of a line in the string's colour, or none of it.
+        let strings = |language, text: &str| -> Vec<Option<bool>> {
+            highlight(language, text)
+                .iter()
+                .map(|line| {
+                    let string = |run: &Run| run.look.tone == Tone::Str;
+                    if line.runs.iter().all(string) { Some(true) } else if line.runs.iter().any(string) { None } else { Some(false) }
+                })
+                .collect()
+        };
+        let (all, some, none) = (Some(true), None, Some(false));
+        assert_eq!(strings(Language::Rust, "let a = r#\"one\nlet \"x\" \\\nend\"#;\nlet b = 1;"), [some, all, some, none]);
+        assert_eq!(strings(Language::Rust, "br##\"\n\"# not yet\n\"##\nlet r = 1;"), [all, all, all, none]);
+        assert_eq!(strings(Language::CSharp, "var a = @\"one\nsay \"\"hi\"\" c:\\\nend\";\nvar b = 1;"), [some, all, some, none]);
+        assert_eq!(strings(Language::CSharp, "var a = $\"\"\"\"\n\"\"\" int x\n\"\"\"\";\nint b = 1;"), [some, all, some, none]);
+        assert_eq!(strings(Language::C, "auto a = R\"sql(\nint x)\"\n)sql\";\nint b = 1;"), [some, all, some, none]);
+        assert_eq!(strings(Language::Go, "a := `one \\`\nvar b = 1"), [some, none]);
+        // Names that only look like the start of one.
+        assert_eq!(strings(Language::Rust, "let r = br + r#type;\nfor x in y {}"), [none, none]);
+        assert_eq!(strings(Language::CSharp, "var s = $\"{a}\";\nint @class = 1;"), [some, none]);
     }
 
     #[test]

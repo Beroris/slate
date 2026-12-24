@@ -178,7 +178,6 @@ Not measured yet: typing latency in very large files, files over 100 MB, and lon
 
 ## Known gaps
 
-- Raw strings spanning several lines (Rust `r#"…"#`, for example) are coloured as code inside.
 - Find is plain text (no regular expressions) and searches the current tab only.
 
 ## Installing
