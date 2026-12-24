@@ -231,6 +231,25 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Has every change on this connection reach the disk before it counts as saved. Without it, a
+    /// power cut can take back the last few seconds.
+    pub fn flush_every_save(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA synchronous = FULL;")
+    }
+
+    /// Keeps other connections from writing until it's dropped, as a stuck program would.
+    #[doc(hidden)]
+    pub fn hold_for_test(&self) -> impl Drop + '_ {
+        struct Held<'a>(&'a Connection);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.execute_batch("ROLLBACK");
+            }
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        Held(&self.conn)
+    }
+
     /// Saves in one statement, so a crash leaves either the old text or the new. Returns false if
     /// there's no such note.
     pub fn save_note(&self, id: i64, body: &str) -> Result<bool> {

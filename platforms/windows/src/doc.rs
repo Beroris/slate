@@ -17,7 +17,7 @@ use crate::theme::Theme;
 use crate::util::{SendHwnd, key_held, scale, wide};
 use slate_core::markdown::{self as md, Look, Tone};
 use slate_core::rich_text::{self as rt, Block, Flag, RichLine, Style as RStyle};
-use slate_core::settings::Settings;
+use slate_core::settings::{FileStamp, Settings};
 use slate_core::syntax::{self, Language};
 use slate_core::text_file::{self, Decoded, Encoding, LineEnding};
 use slate_core::vim_text::{Buffer, Env, Key, Mode, Place, Request, Vim};
@@ -3100,7 +3100,8 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
             WM_NOTE_SAVED => {
-                if let Some(state) = doc_state(hwnd) {
+                // Windows reuses handles, so this may be about a tab that has closed.
+                if let Some(state) = doc_state(hwnd).filter(|state| matches!(state.kind, Kind::Note { id } if id as isize == lparam.0)) {
                     // After a failure the saver keeps trying, and says when it worked.
                     state.save_state = if wparam.0 != 0 { SaveState::Saved } else { SaveState::Failed };
                     state.tell_main();
@@ -3179,7 +3180,9 @@ fn keeping_formatting(state: &mut Doc, change: impl FnOnce(&Doc)) {
         }
         change(state);
         if let Some(tom) = tom.as_ref() {
+            let _ = tom.Freeze();
             apply_lines(tom, 0, &lines, true);
+            let _ = tom.Unfreeze();
             let _ = tom.Undo(tomResume.0);
         }
     }
@@ -3490,7 +3493,13 @@ pub fn save_file(hwnd: HWND, path: Option<&str>) -> Result<(), SaveError> {
     };
     let text = read_text(state.edit);
     let bytes = text_file::encode(&text, state.facts.encoding, state.facts.line_ending).map_err(|e| SaveError::Unencodable { character: e.character, line: e.line })?;
-    crate::files::write_replacing(&target, &bytes).map_err(|e| SaveError::Io(e.to_string()))?;
+    if let Err(error) = crate::files::write_replacing(&target, &bytes) {
+        // Putting the old text back changes the file's time, which isn't another program's doing.
+        if matches!(&state.kind, Kind::File { path: Some(own) } if *own == target) && state.facts.stamp.is_some() {
+            state.facts.stamp = file_stamp(&target);
+        }
+        return Err(SaveError::Io(error.to_string()));
+    }
     let renamed = path.is_some() && !matches!(&state.kind, Kind::File { path: Some(p) } if p.eq_ignore_ascii_case(&target));
     state.kind = Kind::File { path: Some(target.clone()) };
     state.facts.stamp = file_stamp(&target);
@@ -3528,7 +3537,7 @@ pub fn check_disk(hwnd: HWND) -> Disk {
     let Kind::File { path: Some(path) } = &state.kind else { return Disk::Same };
     match (file_stamp(path), state.facts.stamp) {
         (None, Some(_)) => Disk::Gone,
-        (Some(now), Some(then)) if now != then => Disk::Changed,
+        (Some(now), then) if Some(now) != then => Disk::Changed,
         _ => Disk::Same,
     }
 }
@@ -3564,6 +3573,22 @@ pub fn accept_disk(hwnd: HWND) {
     }
 }
 
+/// The file as it was last read or written, for the session. All zero if it had gone.
+pub fn stamp(hwnd: HWND) -> Option<FileStamp> {
+    let Some((time, length)) = doc_state(hwnd)?.facts.stamp else { return Some(FileStamp::default()) };
+    let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(FileStamp { seconds: since.as_secs(), nanos: since.subsec_nanos(), length })
+}
+
+/// Unsaved text comes from the file as it was at `stamp`, so a change since then is asked about.
+pub fn set_stamp(hwnd: HWND, stamp: FileStamp) {
+    if let Some(state) = doc_state(hwnd) {
+        let since = std::time::Duration::from_secs(stamp.seconds).checked_add(std::time::Duration::from_nanos(stamp.nanos.into()));
+        let time = since.and_then(|since| SystemTime::UNIX_EPOCH.checked_add(since)).filter(|_| stamp != FileStamp::default());
+        state.facts.stamp = time.map(|time| (time, stamp.length));
+    }
+}
+
 /// Text restored from a backup, which still needs saving.
 pub fn restore_unsaved(hwnd: HWND, text: &str) {
     put_text(hwnd, text);
@@ -3591,6 +3616,10 @@ pub fn set_caret(hwnd: HWND, unit: u32) {
 
 pub fn set_theme(hwnd: HWND, theme: Theme) {
     let Some(state) = doc_state(hwnd) else { return };
+    // Windows says its colours changed more often than they do.
+    if state.theme == theme {
+        return;
+    }
     state.theme = theme;
     // New colours aren't an edit: the file is no more unsaved than it was.
     keeping_formatting(state, set_default_format);
@@ -3929,7 +3958,7 @@ mod tests {
             }
             assert!(is_dirty(doc), "{what}: typing is an edit");
             flush_note(doc);
-            saver.catch_up();
+            saver.catch_up(std::time::Duration::from_secs(20));
             let expected = FORMATTED.replace("A title", "A titles");
             let saved = store.note_body(id).unwrap().unwrap();
             assert_eq!(saved, expected, "{what}: as saved");
@@ -3940,6 +3969,24 @@ mod tests {
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn undo_reaches_past_a_new_look() {
+        use slate_core::settings::ThemeChoice;
+        let (doc, mut saver) = open(Kind::Note { id: 1 }, Content::Note(FORMATTED));
+        let edit = edit_of(doc).unwrap();
+        set_sel(edit, 7, 7);
+        unsafe {
+            SendMessageW(edit, WM_CHAR, Some(WPARAM('s' as usize)), Some(LPARAM(1)));
+        }
+        restyle(doc, false);
+        set_theme(doc, Theme::pick(ThemeChoice::Dark));
+        unsafe {
+            SendMessageW(edit, EM_UNDO, None, None);
+        }
+        assert_eq!(content(doc), FORMATTED);
+        saver.finish();
     }
 
     #[test]

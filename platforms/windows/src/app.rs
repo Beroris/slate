@@ -7,7 +7,7 @@
 use crate::doc::{self, Content, Disk, FindOptions, Kind, SaveError};
 use crate::gfx::{self, Rgb};
 use crate::menu::{Corner, Menu};
-use crate::saver::{Saver, WM_NOTES_CHANGED};
+use crate::saver::{NOTE_BACKUP, Saver, WM_NOTES_CHANGED};
 use crate::theme::Theme;
 use crate::util::{self, SendHwnd, WM_MOUSELEAVE, key_held, scale, track_leave, wide};
 use crate::{file_icon, preview, startup, update};
@@ -1454,13 +1454,18 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
     }
     // Changed by another program since it was read: that's asked about first.
     if !save_as && doc::file_path(tab).is_some() {
-        let unsaved = doc::is_dirty(tab);
-        if !check_disk(state, tab) || !state.tabs.contains(&tab) {
-            return false;
+        match check_disk(state, tab) {
+            Looked::Kept => {}
+            // There's nothing left to save.
+            Looked::Reloaded => return true,
+            Looked::Cancelled => return false,
+            Looked::Unreadable => {
+                tell(state.hwnd, "The file wasn't saved.\n\nAnother program changed it, and it can't be read just now. Try again, or use Save as.");
+                return false;
+            }
         }
-        if unsaved && !doc::is_dirty(tab) {
-            // Reloaded, so there's nothing left to save.
-            return true;
+        if !state.tabs.contains(&tab) {
+            return false;
         }
     }
     let mut path = if save_as || doc::file_path(tab).is_none() {
@@ -1512,11 +1517,13 @@ fn safe_file_name(title: &str) -> String {
 fn session_entry(state: &App, tab: HWND) -> Option<SessionTab> {
     let caret = doc::caret(tab);
     if let Some(id) = doc::note_id(tab) {
-        return Some(SessionTab::Note { id, caret });
+        // A new note that's still empty goes when Slate does.
+        let kept = !state.fresh.contains(&id) || !doc::content(tab).trim().is_empty();
+        return kept.then_some(SessionTab::Note { id, caret });
     }
     let backup = state.backups.get(&(tab.0 as isize)).map(|(_, name)| name.clone());
     match (doc::file_path(tab), backup) {
-        (Some(path), backup) => Some(SessionTab::File { path, caret, backup }),
+        (Some(path), backup) => Some(SessionTab::File { path, caret, backup, stamp: doc::stamp(tab) }),
         (None, Some(backup)) => Some(SessionTab::Draft { backup, caret, title: String::new() }),
         (None, None) => None,
     }
@@ -1554,7 +1561,7 @@ fn close_tab(state: &mut App, index: usize, ask: bool) -> bool {
             // The file may have changed on disk while the question was up: ask about that before
             // saving over it.
             // Reloading leaves nothing to save; cancelling that question keeps the tab open.
-            if answer == IDYES && !check_disk(state, tab) {
+            if answer == IDYES && matches!(check_disk(state, tab), Looked::Cancelled | Looked::Unreadable) {
                 return false;
             }
             // Tabs may have moved while the question was up.
@@ -1564,7 +1571,7 @@ fn close_tab(state: &mut App, index: usize, ask: bool) -> bool {
             }
         }
         if let Some(path) = doc::file_path(tab) {
-            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None });
+            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None, stamp: None });
         }
         forget_backup(state, tab);
     }
@@ -1625,17 +1632,29 @@ fn next_tab(state: &mut App, step: isize) {
 
 // --- Files on disk --------------------------------------------------------------------------
 
+/// What came of looking at a tab's file on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Looked {
+    /// The text here stays as it is, whether or not the file changed.
+    Kept,
+    /// The text here is now the file's.
+    Reloaded,
+    /// The question was cancelled (Escape, or quitting), and will be asked again.
+    Cancelled,
+    /// The file changed, and couldn't be read.
+    Unreadable,
+}
+
 /// Takes in a file that changed on disk, asking first if there are unsaved changes here.
-/// Returns false if that question was cancelled (Escape, or quitting), leaving the change to be
-/// asked about again.
-fn check_disk(state: &mut App, tab: HWND) -> bool {
+fn check_disk(state: &mut App, tab: HWND) -> Looked {
+    let mut looked = Looked::Kept;
     // Looked at now, so a check waiting for a dialog to close doesn't ask a second time.
     settle_disk_waiting(tab);
     match doc::check_disk(tab) {
         Disk::Same => {}
         Disk::Changed => {
             if !doc::is_dirty(tab) {
-                doc::reload(tab);
+                looked = if doc::reload(tab) { Looked::Reloaded } else { Looked::Unreadable };
             } else {
                 let name = doc::info(tab).map(|i| i.title).unwrap_or_default();
                 let title = format!("{name} was changed by another program.");
@@ -1654,15 +1673,11 @@ fn check_disk(state: &mut App, tab: HWND) -> bool {
                 // Coming back to Slate while this was up queued the same question: it's answered.
                 settle_disk_waiting(tab);
                 match answer {
-                    IDYES if doc::reload(tab) => {}
+                    IDYES => looked = if doc::reload(tab) { Looked::Reloaded } else { Looked::Unreadable },
                     IDNO => {
                         doc::accept_disk(tab);
                     }
-                    // Cancelled, or the file couldn't be read back: nothing is settled.
-                    _ => {
-                        invalidate(state.hwnd);
-                        return false;
-                    }
+                    _ => looked = Looked::Cancelled,
                 }
             }
             invalidate(state.hwnd);
@@ -1674,11 +1689,17 @@ fn check_disk(state: &mut App, tab: HWND) -> bool {
             invalidate(state.hwnd);
         }
     }
-    true
+    looked
 }
 
 fn backup_name(state: &App, tab: HWND) -> String {
-    state.backups.get(&(tab.0 as isize)).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("{}-{}.txt", std::process::id(), tab.0 as isize))
+    if let Some((_, name)) = state.backups.get(&(tab.0 as isize)) {
+        return name.clone();
+    }
+    // Windows uses both numbers again, and an older backup may still be there.
+    let dir = state.backups_dir();
+    let names = (0u32..).map(|n| format!("{}-{}-{n}.txt", std::process::id(), tab.0 as isize));
+    names.into_iter().find(|name| !dir.join(name).exists()).unwrap_or_default()
 }
 
 /// Writes unsaved files to the backups folder, so nothing's lost if Slate or Windows stops.
@@ -1715,7 +1736,7 @@ fn back_up(state: &mut App) -> bool {
 
 fn forget_backup(state: &mut App, tab: HWND) {
     if let Some((_, name)) = state.backups.remove(&(tab.0 as isize)) {
-        let _ = std::fs::remove_file(state.backups_dir().join(name));
+        util::remove_or_empty(&state.backups_dir().join(name));
     }
 }
 
@@ -1739,25 +1760,35 @@ fn save_session(state: &mut App) -> bool {
 }
 
 /// Saves every note, backs up every unsaved file and remembers the tabs, so closing never asks.
-/// Saves everything before Slate closes. Returns false if there's text that couldn't be put
-/// anywhere, which closing would lose.
-fn save_everything(state: &mut App) -> bool {
+/// Returns false if there's text that couldn't be put anywhere, which closing would lose. It takes little longer than `limit`: Windows gives a program five seconds when signing out.
+fn save_everything(state: &mut App, limit: std::time::Duration) -> bool {
     for &tab in &state.tabs {
-        if let Some(id) = doc::note_id(tab) {
-            doc::flush_note(tab);
-            if state.fresh.contains(&id) && doc::content(tab).trim().is_empty() {
-                if let Some(store) = state.store.as_ref() {
-                    let _ = store.delete_if_empty(id);
-                }
-            }
-        }
+        doc::flush_note(tab);
     }
+    // Notes first: a big file's backup may be what fills the disk.
+    let settled = state.saver.settle(limit);
     // Written even if nothing changed: the file may have gone since.
     state.settings_written.borrow_mut().clear();
     let backed_up = save_session(state);
-    state.saver.settle() && backed_up
     // Closing a tab or saving its file removes its backup. Any other is somebody's text, and
-    // opens as a draft next time.
+    // comes back next time.
+    settled && backed_up
+}
+
+/// The last thing before Slate ends, once it's certain that it will.
+fn finish(state: &mut App) {
+    if !state.saver.finish() {
+        // The database is stuck, and would keep Slate waiting too.
+        return;
+    }
+    for &tab in &state.tabs {
+        let Some(id) = doc::note_id(tab).filter(|id| state.fresh.contains(id)) else { continue };
+        if doc::content(tab).trim().is_empty() {
+            if let Some(store) = state.store.as_ref() {
+                let _ = store.delete_if_empty(id);
+            }
+        }
+    }
 }
 
 fn restore_session(state: &mut App) {
@@ -1767,7 +1798,7 @@ fn restore_session(state: &mut App) {
     for entry in &session.tabs {
         let tab = match entry {
             SessionTab::Note { id, caret } => open_note(state, *id).map(|t| (t, *caret)),
-            SessionTab::File { path, caret, backup } => {
+            SessionTab::File { path, caret, backup, stamp } => {
                 let saved = backup.as_ref().and_then(|name| std::fs::read_to_string(dir.join(name)).ok().map(|text| (name.clone(), text)));
                 let tab = open_path(state, path, true).or_else(|| {
                     // The file's gone, but its unsaved text isn't.
@@ -1778,6 +1809,9 @@ fn restore_session(state: &mut App) {
                 });
                 if let (Some(tab), Some((name, text))) = (tab, saved) {
                     doc::restore_unsaved(tab, &text);
+                    if let Some(stamp) = stamp {
+                        doc::set_stamp(tab, *stamp);
+                    }
                     state.backups.insert(tab.0 as isize, (u64::MAX, name));
                 }
                 tab.map(|t| (t, *caret))
@@ -1804,8 +1838,9 @@ fn restore_session(state: &mut App) {
     }
 }
 
-/// Opens every backup the session didn't mention as a draft: a note that couldn't be saved as
-/// Slate closed, or anything at all when the settings were damaged.
+/// Brings back every backup the session didn't mention. The text of a note that couldn't be saved
+/// becomes a note of its own, beside the older one. Anything else opens as a draft: an unsaved
+/// file from a crash, or all of them when the settings were damaged.
 fn rescue_backups(state: &mut App) {
     let dir = state.backups_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
@@ -1815,6 +1850,26 @@ fn rescue_backups(state: &mut App) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        if text.is_empty() {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        if let Some(rest) = name.strip_prefix(NOTE_BACKUP) {
+            let id = rest.split('-').next().and_then(|id| id.parse::<i64>().ok());
+            let note = state.store.as_ref().and_then(|store| {
+                // The save may have worked just before Slate was stopped.
+                let saved = id.is_some_and(|id| store.note_body(id).is_ok_and(|body| body.as_deref() == Some(text.as_str())));
+                if saved { Some(None) } else { store.create_note(&text, None).ok().map(Some) }
+            });
+            if let Some(made) = note {
+                util::remove_or_empty(&entry.path());
+                if let Some(id) = made {
+                    open_note(state, id);
+                    refresh_notes(state);
+                }
+                continue;
+            }
+        }
         if let Some(tab) = new_file(state) {
             doc::restore_unsaved(tab, &text);
             state.backups.insert(tab.0 as isize, (u64::MAX, name));
@@ -2367,8 +2422,10 @@ fn note_menu(state: &mut App, note: NoteSummary, x: i32, y: i32) {
             if let Some(tab) = find_tab(state, |tab| doc::note_id(tab) == Some(note.id)).and_then(|index| state.tabs.get(index)) {
                 doc::flush_note(*tab);
             }
-            state.saver.catch_up();
-            if let Ok(Some(copy)) = store.duplicate_note(note.id) {
+            state.saver.catch_up(std::time::Duration::from_secs(2));
+            if state.saver.queue.waiting(note.id).is_some() {
+                tell(state.hwnd, "Couldn't duplicate the note.\n\nIts latest changes haven't been saved yet.");
+            } else if let Ok(Some(copy)) = store.duplicate_note(note.id) {
                 refresh_notes(state);
                 open_note(state, copy);
             }
@@ -3206,23 +3263,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                     let _ = PostMessageW(Some(hwnd), message_id, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
-                if !save_everything(state) {
+                if !save_everything(state, std::time::Duration::from_secs(4)) {
                     let question = "Some of your text couldn't be saved.\n\nThe disk may be full. Slate can stay open while you make room, or while you copy the text somewhere else.";
                     if crate::dialog::confirm(hwnd, question, "Close and lose it", "Keep open", true) {
-                        state.saver.finish();
+                        finish(state);
                         let _ = DestroyWindow(hwnd);
                     }
                     return LRESULT(0);
                 }
-                state.saver.finish();
+                finish(state);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    save_everything(state);
-                    state.saver.finish();
+                    save_everything(state, std::time::Duration::from_millis(1500));
+                    finish(state);
                 }
                 LRESULT(0)
             }

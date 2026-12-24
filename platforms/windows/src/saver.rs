@@ -1,6 +1,7 @@
 //! Saves notes on a thread of their own, so typing in a long note never waits for the disk.
-//! A note's text stays in the queue until it's in the database, whatever becomes of its tab: a
-//! save that fails is tried again until it works, and `settle` gives it a file if it never does.
+//! A note's text stays in the queue until it's in the database, whatever becomes of its tab. A
+//! save that fails is tried again until it works, and meanwhile the text is in a file among the
+//! backups, so neither a crash nor closing Slate loses it.
 
 use crate::util::SendHwnd;
 use slate_data::Store;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 /// Posted to the document when a save finishes: `wparam` 1 if it worked, `lparam` the note's id.
@@ -27,13 +28,27 @@ struct Waiting {
     doc: SendHwnd,
 }
 
-type Notes = Arc<Mutex<HashMap<i64, Waiting>>>;
+/// The file that holds a note's text while the database doesn't.
+struct Kept {
+    path: PathBuf,
+    /// The text that's in it, if it was written whole.
+    body: Option<Arc<String>>,
+}
+
+#[derive(Default)]
+struct Notes {
+    waiting: HashMap<i64, Waiting>,
+    kept: HashMap<i64, Kept>,
+}
+
+type Shared = Arc<Mutex<Notes>>;
 
 enum Request {
     /// There's something new to save.
     Save,
     /// Tries everything once more, then answers.
     CatchUp(Sender<()>),
+    /// Stops at once. Whatever is waiting has been settled.
     Quit,
 }
 
@@ -41,25 +56,66 @@ enum Request {
 #[derive(Clone)]
 pub struct SaveQueue {
     tx: Sender<Request>,
-    waiting: Notes,
+    notes: Shared,
 }
 
-/// The queue holds nothing half done, so a thread that panicked doesn't make it unusable.
-fn lock(notes: &Notes) -> MutexGuard<'_, HashMap<i64, Waiting>> {
+/// Nothing is ever left half done in there, so a thread that panicked doesn't make it unusable.
+fn lock(notes: &Shared) -> MutexGuard<'_, Notes> {
     notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+impl Notes {
+    /// Puts a waiting note's text in a file, unless it's there already. Returns whether it is.
+    fn keep(&mut self, backups: &Path, id: i64) -> bool {
+        let Some(note) = self.waiting.get(&id) else { return true };
+        if note.body.trim().is_empty() {
+            return true;
+        }
+        if self.kept.get(&id).and_then(|kept| kept.body.as_ref()).is_some_and(|body| Arc::ptr_eq(body, &note.body)) {
+            return true;
+        }
+        let _ = std::fs::create_dir_all(backups);
+        let kept = self.kept.entry(id).or_insert_with(|| {
+            // A name nothing else uses: an earlier run may have left one.
+            let path = (0u32..).map(|n| backups.join(format!("{NOTE_BACKUP}{id}-{n}.txt"))).find(|path| !path.exists());
+            Kept { path: path.unwrap_or_default(), body: None }
+        });
+        let written = crate::util::write_atomic(&kept.path, note.body.as_bytes()).is_ok();
+        if written {
+            kept.body = Some(note.body.clone());
+        }
+        written
+    }
+
+    /// Takes a note off the queue, unless newer text came in meanwhile. Once the database has the
+    /// text, the file isn't needed.
+    fn done(&mut self, id: i64, body: &Arc<String>, saved: bool) {
+        if !self.waiting.get(&id).is_some_and(|now| Arc::ptr_eq(&now.body, body)) {
+            return;
+        }
+        self.waiting.remove(&id);
+        if saved {
+            if let Some(kept) = self.kept.remove(&id) {
+                crate::util::remove_or_empty(&kept.path);
+            }
+        }
+    }
+}
+
+/// How the backup of a note is named, before its id.
+pub const NOTE_BACKUP: &str = "note-";
 
 impl SaveQueue {
     /// Queues a note's text, in place of any older text still waiting. Returns false if nothing
     /// is there to save it. It's still kept for `settle`.
     pub fn save(&self, id: i64, body: String, doc: SendHwnd) -> bool {
-        lock(&self.waiting).insert(id, Waiting { body: Arc::new(body), doc });
+        lock(&self.notes).waiting.insert(id, Waiting { body: Arc::new(body), doc });
         self.tx.send(Request::Save).is_ok()
     }
 
     /// A note's text, if it's newer than the database's.
     pub fn waiting(&self, id: i64) -> Option<Arc<String>> {
-        lock(&self.waiting).get(&id).map(|note| note.body.clone())
+        lock(&self.notes).waiting.get(&id).map(|note| note.body.clone())
     }
 }
 
@@ -72,78 +128,107 @@ pub struct Saver {
 impl Saver {
     pub fn start(database: PathBuf, backups: PathBuf, main: SendHwnd) -> Saver {
         let (tx, rx) = channel();
-        let waiting = Notes::default();
-        let (notes, folder) = (waiting.clone(), backups.clone());
-        let thread = std::thread::Builder::new().name("note saver".into()).spawn(move || run(&database, &folder, main, &notes, &rx)).ok();
-        Saver { queue: SaveQueue { tx, waiting }, backups, thread }
+        let notes = Shared::default();
+        let (shared, folder) = (notes.clone(), backups.clone());
+        let thread = std::thread::Builder::new().name("note saver".into()).spawn(move || run(&database, &folder, main, &shared, &rx)).ok();
+        Saver { queue: SaveQueue { tx, notes }, backups, thread }
     }
 
-    /// Waits until every queued save has been tried.
-    pub fn catch_up(&self) {
+    /// Waits until every queued save has been tried, but no longer than `limit`.
+    pub fn catch_up(&self, limit: Duration) {
         let (done, finished) = channel();
         if self.queue.tx.send(Request::CatchUp(done)).is_ok() {
-            let _ = finished.recv();
+            let _ = finished.recv_timeout(limit);
         }
     }
 
-    /// Tries every queued save, and leaves the text of any note that still can't be saved in the
-    /// backups folder, where it opens as a draft next time. Returns false if even that failed.
-    pub fn settle(&self) -> bool {
-        self.catch_up();
-        let mut waiting = lock(&self.queue.waiting);
-        waiting.retain(|id, note| set_aside(&self.backups, *id, &note.body, None).is_err());
-        waiting.is_empty()
+    /// Makes sure every queued note is in the database or in a file, which becomes a note of its
+    /// own next time. A note in a file stays queued. Takes little longer than `limit`, however
+    /// stuck the database is. Returns false if there's text that's in neither.
+    pub fn settle(&self, limit: Duration) -> bool {
+        // Nearly always enough, and then there's no file to write.
+        let quick = limit.min(Duration::from_millis(300));
+        self.catch_up(quick);
+        let mut notes = lock(&self.queue.notes);
+        let waiting: Vec<i64> = notes.waiting.keys().copied().collect();
+        if waiting.is_empty() {
+            return true;
+        }
+        let mut safe = true;
+        for id in waiting {
+            safe &= notes.keep(&self.backups, id);
+        }
+        drop(notes);
+        self.catch_up(limit - quick);
+        safe || lock(&self.queue.notes).waiting.is_empty()
     }
 
-    /// Stops the saver, once everything has settled.
-    pub fn finish(&mut self) {
+    /// Stops the saver, once everything has settled. One that's stuck on the database is left to
+    /// end with Slate: what it was saving is in a file, and the database undoes half a save.
+    /// Returns whether it stopped.
+    pub fn finish(&mut self) -> bool {
         let _ = self.queue.tx.send(Request::Quit);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else { return true };
+        let started = Instant::now();
+        while !thread.is_finished() {
+            if started.elapsed() > Duration::from_secs(1) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
+        thread.join().is_ok()
     }
 }
 
-fn run(database: &Path, backups: &Path, main: SendHwnd, notes: &Notes, rx: &Receiver<Request>) {
-    let mut store = Store::open(database).ok();
-    // Files holding the text of notes that are no longer in the database, by note.
-    let mut aside: HashMap<i64, PathBuf> = HashMap::new();
+fn run(database: &Path, backups: &Path, main: SendHwnd, notes: &Shared, rx: &Receiver<Request>) {
+    let mut store = open(database);
     loop {
-        let idle = lock(notes).is_empty();
+        let idle = lock(notes).waiting.is_empty();
         let first = if idle { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(RETRY) };
-        let mut quit = matches!(first, Err(RecvTimeoutError::Disconnected));
+        if matches!(first, Err(RecvTimeoutError::Disconnected)) {
+            return;
+        }
         let mut answers = Vec::new();
         for request in first.into_iter().chain(rx.try_iter()) {
             match request {
                 Request::Save => {}
                 Request::CatchUp(done) => answers.push(done),
-                Request::Quit => quit = true,
+                Request::Quit => return,
             }
         }
-        // Saved without holding the queue, so typing never waits for the disk.
-        let batch: Vec<(i64, Waiting)> = lock(notes).iter().map(|(id, note)| (*id, note.clone())).collect();
+        // Saved without holding the queue, so typing never waits for the database.
+        let batch: Vec<(i64, Waiting)> = lock(notes).waiting.iter().map(|(id, note)| (*id, note.clone())).collect();
         let mut saved_any = false;
         for (id, note) in batch {
-            let settled = match save(&mut store, database, id, &note.body) {
+            let mut found = None;
+            for attempt in 0..3 {
+                found = save(&mut store, database, id, &note.body);
+                if found.is_some() {
+                    break;
+                }
+                // The database may be stuck for a long time, so the text goes in a file first.
+                lock(notes).keep(backups, id);
+                std::thread::sleep(Duration::from_millis(50 << attempt));
+            }
+            let saved = match found {
                 Some(true) => true,
-                // Not in the database any more. An empty one was cleared away; anything else is
-                // text with nowhere to go.
+                // Not in the database any more. An empty one was cleared away. Anything else is
+                // text with nowhere to go, so its file stays.
                 Some(false) if note.body.trim().is_empty() => true,
                 Some(false) => {
-                    let kept = set_aside(backups, id, &note.body, aside.get(&id));
-                    if let Ok(path) = kept {
-                        aside.insert(id, path);
-                        remove(notes, id, &note);
+                    let mut notes = lock(notes);
+                    if notes.keep(backups, id) {
+                        notes.done(id, &note.body, false);
                     }
                     false
                 }
                 None => false,
             };
-            if settled {
+            if saved {
                 saved_any = true;
-                remove(notes, id, &note);
+                lock(notes).done(id, &note.body, true);
             }
-            note.doc.post(WM_NOTE_SAVED, settled as usize, id as isize);
+            note.doc.post(WM_NOTE_SAVED, saved as usize, id as isize);
         }
         if saved_any {
             main.post(WM_NOTES_CHANGED, 0, 0);
@@ -151,45 +236,28 @@ fn run(database: &Path, backups: &Path, main: SendHwnd, notes: &Notes, rx: &Rece
         for done in answers {
             let _ = done.send(());
         }
-        if quit {
-            break;
-        }
     }
 }
 
-/// Takes a note off the queue, unless newer text came in meanwhile.
-fn remove(notes: &Notes, id: i64, done: &Waiting) {
-    let mut notes = lock(notes);
-    if notes.get(&id).is_some_and(|now| Arc::ptr_eq(&now.body, &done.body)) {
-        notes.remove(&id);
-    }
+fn open(database: &Path) -> Option<Store> {
+    let store = Store::open(database).ok()?;
+    let _ = store.flush_every_save();
+    Some(store)
 }
 
 /// Whether the note was saved (`false` if there's no such note), or nothing if the database
 /// couldn't be written to.
 fn save(store: &mut Option<Store>, database: &Path, id: i64, body: &str) -> Option<bool> {
-    for attempt in 0..3 {
-        // A connection that broke stays broken, so each try after a failure gets a new one. Not
-        // where the file has gone: opening it would make an empty one.
-        if store.is_none() && database.exists() {
-            *store = Store::open(database).ok();
-        }
-        if let Some(Ok(found)) = store.as_ref().map(|store| store.save_note(id, body)) {
-            return Some(found);
-        }
-        *store = None;
-        std::thread::sleep(Duration::from_millis(50 << attempt));
+    // A connection that broke stays broken, so each try after a failure gets a new one. Not where
+    // the file has gone: opening it would make an empty one.
+    if store.is_none() && database.exists() {
+        *store = open(database);
     }
-    None
-}
-
-/// Leaves a note's text among the backups, in `file` or under a name nothing else uses.
-fn set_aside(backups: &Path, id: i64, body: &str, file: Option<&PathBuf>) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(backups)?;
-    let fresh = || (0..).map(|n| backups.join(format!("note-{id}-{n}.txt"))).find(|path| !path.exists());
-    let Some(path) = file.cloned().or_else(fresh) else { return Err(std::io::Error::other("no name left")) };
-    crate::util::write_atomic(&path, body.as_bytes())?;
-    Ok(path)
+    let saved = store.as_ref().and_then(|store| store.save_note(id, body).ok());
+    if saved.is_none() {
+        *store = None;
+    }
+    saved
 }
 
 #[cfg(test)]
@@ -203,6 +271,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+
+    const LONG: Duration = Duration::from_secs(20);
 
     fn nobody() -> SendHwnd {
         SendHwnd::new(HWND::default())
@@ -219,7 +289,7 @@ mod tests {
             saver.queue.save(7, text.into(), nobody());
             // Opening the note again gets this, not what the database has.
             assert_eq!(saver.queue.waiting(7).unwrap().as_str(), text);
-            assert!(saver.settle());
+            assert!(saver.settle(LONG));
             saver.finish();
         }
         // The newest text of each run, and the second didn't write over the first.
@@ -235,11 +305,38 @@ mod tests {
         std::fs::write(dir.join("backups"), "a file where the folder should be").unwrap();
         let mut saver = Saver::start(dir.join("slate.db"), dir.join("backups"), nobody());
         saver.queue.save(7, "text".into(), nobody());
-        assert!(!saver.settle());
+        assert!(!saver.settle(LONG));
         // Still held, so Slate can stay open and try again.
         assert!(saver.queue.waiting(7).is_some());
         saver.finish();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_locked_database_keeps_nobody_waiting_and_loses_nothing() {
+        let dir = folder("locked");
+        let database = dir.join("slate.db");
+        let store = Store::open(&database).unwrap();
+        let id = store.create_note("old", None).unwrap();
+        let holder = store.hold_for_test();
+        let mut saver = Saver::start(database.clone(), dir.join("backups"), nobody());
+        saver.queue.save(id, "new".into(), nobody());
+        let started = Instant::now();
+        assert!(saver.settle(Duration::from_millis(1500)));
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let file = dir.join(format!("backups/note-{id}-0.txt"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        // Slate stayed open after all: the text is still on its way, and still what opens.
+        assert_eq!(saver.queue.waiting(id).unwrap().as_str(), "new");
+        saver.queue.save(id, "newer".into(), nobody());
+        drop(holder);
+        saver.catch_up(LONG);
+        assert_eq!(store.note_body(id).unwrap().as_deref(), Some("newer"));
+        assert!(saver.queue.waiting(id).is_none());
+        assert!(!file.exists(), "the file goes once the note is saved");
+        saver.finish();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -254,16 +351,16 @@ mod tests {
         std::fs::create_dir(&database).unwrap();
         let mut saver = Saver::start(database.clone(), dir.join("backups"), nobody());
         saver.queue.save(id, "new".into(), nobody());
-        saver.catch_up();
+        saver.catch_up(LONG);
         assert!(saver.queue.waiting(id).is_some());
         std::fs::remove_dir(&database).unwrap();
         std::fs::rename(made.with_extension("db"), &database).unwrap();
         std::thread::sleep(RETRY + Duration::from_secs(1));
         assert!(saver.queue.waiting(id).is_none());
         assert_eq!(Store::open(&database).unwrap().note_body(id).unwrap().as_deref(), Some("new"));
-        assert!(saver.settle());
+        assert!(saver.settle(LONG));
         saver.finish();
-        assert!(!dir.join("backups").exists());
+        assert_eq!(std::fs::read_dir(dir.join("backups")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -280,9 +377,9 @@ mod tests {
         saver.queue.save(blank, "  ".into(), nobody());
         for text in ["one", "one two"] {
             saver.queue.save(id, text.into(), nobody());
-            saver.catch_up();
+            saver.catch_up(LONG);
         }
-        assert!(saver.settle());
+        assert!(saver.settle(LONG));
         saver.finish();
         let files: Vec<_> = std::fs::read_dir(dir.join("backups")).unwrap().flatten().map(|entry| std::fs::read_to_string(entry.path()).unwrap()).collect();
         assert_eq!(files, ["one two"]);

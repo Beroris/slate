@@ -36,12 +36,14 @@ enum Failure {
     Kept(std::io::Error),
     /// The old text couldn't be put back.
     Damaged(std::io::Error),
+    /// There was no file, and there still isn't.
+    Missing(std::io::Error),
 }
 
 fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
     let Ok((mut file, temp)) = (steps.make)(target) else {
         return write_over(target, bytes, steps).map_err(|failure| match failure {
-            Failure::Kept(error) => error,
+            Failure::Kept(error) | Failure::Missing(error) => error,
             Failure::Damaged(error) => Error::new(error.kind(), format!("{error}\n\nThe file on disk is now damaged. Keep this tab open and save it somewhere else.")),
         });
     };
@@ -67,11 +69,12 @@ fn replace(target: &Path, bytes: &[u8], steps: &Steps) -> std::io::Result<()> {
             let _ = std::fs::remove_file(&temp);
             Ok(())
         }
-        Err(Failure::Kept(error)) => {
+        // Looked at again: a network drive may have gone, and the file with it.
+        Err(Failure::Kept(error)) if matches!(target.try_exists(), Ok(true)) => {
             let _ = std::fs::remove_file(&temp);
             Err(error)
         }
-        Err(Failure::Damaged(error)) => Err(kept(error)),
+        Err(Failure::Kept(error) | Failure::Damaged(error) | Failure::Missing(error)) => Err(kept(error)),
     }
 }
 
@@ -110,7 +113,7 @@ fn write_over(target: &Path, bytes: &[u8], steps: &Steps) -> Result<(), Failure>
         return (steps.write)(&mut file, bytes).and_then(|()| flush(&file)).map_err(|error| {
             drop(file);
             let _ = std::fs::remove_file(target);
-            Failure::Kept(error)
+            Failure::Missing(error)
         });
     }
     let old = std::fs::read(target).map_err(Failure::Kept)?;
@@ -277,6 +280,28 @@ mod tests {
         // Another save that fails doesn't touch it.
         let steps = Steps { make: &make_beside, write: &stopping(&[0]), swap: &swap_in };
         assert!(replace(&path, b"newer", &steps).is_err());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"a new text");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_kept_when_the_file_goes_while_its_written() {
+        let dir = folder("gone");
+        let path = dir.join("a.txt");
+        std::fs::write(&path, b"the old text").unwrap();
+        // As if the drive went away: the write fails, and the file isn't there afterwards.
+        let count_writes = std::cell::Cell::new(0);
+        let write = |file: &mut File, bytes: &[u8]| {
+            if count_writes.replace(count_writes.get() + 1) != 1 {
+                return file.write_all(bytes);
+            }
+            std::fs::remove_file(&path).unwrap();
+            Err(Error::other("the drive has gone"))
+        };
+        let steps = Steps { make: &make_beside, write: &write, swap: &|_, _| false };
+        let error = replace(&path, b"a new text", &steps).unwrap_err().to_string();
+        let copy = dir.join(format!(".a.txt.slate-{}-0.tmp", std::process::id()));
+        assert!(error.contains(&*copy.to_string_lossy()), "{error}");
         assert_eq!(std::fs::read(&copy).unwrap(), b"a new text");
         std::fs::remove_dir_all(&dir).unwrap();
     }

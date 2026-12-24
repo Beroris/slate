@@ -59,9 +59,10 @@ fn pass_to_running(files: &[String], quit: bool) -> bool {
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(None);
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let mut result = 0usize;
-        let _ = SendMessageTimeoutW(running, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_NORMAL, 5_000, Some(&mut result));
+        let _ = SendMessageTimeoutW(running, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_NORMAL, 12_000, Some(&mut result));
+        // Anything else means it's closing, or stuck, and hasn't taken the files.
+        result == 1
     }
-    true
 }
 
 fn main() {
@@ -86,7 +87,9 @@ fn main() {
     let name: Vec<u16> = format!(r"Local\Slate-{:x}", hash(&util::data_dir().to_string_lossy().to_lowercase())).encode_utf16().chain([0]).collect();
     let only_copy = || unsafe {
         let mutex = CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr()));
-        (mutex, GetLastError() != ERROR_ALREADY_EXISTS)
+        // It can't be opened if it belongs to a copy running as administrator.
+        let first = mutex.is_ok() && GetLastError() != ERROR_ALREADY_EXISTS;
+        (mutex, first)
     };
     let (mut _mutex, mut first) = only_copy();
     // Held by every copy while it runs, so the installer can wait for them all to close.
@@ -101,10 +104,8 @@ fn main() {
     }
     // Another copy without a window is still starting, or closing. Two at once would write over
     // each other's session, so wait for one or the other.
-    for _ in 0..100 {
-        if first {
-            break;
-        }
+    let started = std::time::Instant::now();
+    while !first {
         if pass_to_running(&files, false) {
             return;
         }
@@ -115,6 +116,14 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
         (_mutex, first) = only_copy();
+        if !first && started.elapsed() > std::time::Duration::from_secs(10) {
+            if !minimized {
+                unsafe {
+                    MessageBoxW(None, w!("Slate is already running, but it isn't answering. Close it, then open Slate again."), w!("Slate"), MB_ICONWARNING);
+                }
+            }
+            return;
+        }
     }
     if let Some(start) = util::since_process_start() {
         util::trace(&format!("main reached {:.1} ms after the process started", start / 1000.0));

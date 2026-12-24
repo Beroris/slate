@@ -97,11 +97,23 @@ pub fn orbit_database() -> Option<PathBuf> {
 pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(content)?;
-    flush(&file)?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(content)?;
+        flush(&file)
+    });
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        // Half a file is no use, and on a full disk it's in the way of everything else.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Removes a backup. One that can't be removed is emptied, so its text doesn't come back.
+pub fn remove_or_empty(path: &Path) {
+    if std::fs::remove_file(path).is_err() && path.exists() {
+        let _ = std::fs::write(path, "");
+    }
 }
 
 /// Waits until a file's content is on the disk. Some network and virtual drives have no way to
