@@ -9,6 +9,10 @@
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
+; Windows wants plain numbers for the Setup file's own version: "1.2.1" for "1.2.1-trial.1".
+#ifndef AppNumbers
+  #define AppNumbers AppVersion
+#endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\slate.exe"
 #endif
@@ -27,7 +31,7 @@ AppPublisher=Beroris
 AppPublisherURL=https://github.com/Beroris/slate
 AppSupportURL=https://github.com/Beroris/slate/issues
 AppComments=A fast, lightweight notes app and text editor.
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumbers}
 VersionInfoDescription={#AppName} Setup
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\{#AppName}

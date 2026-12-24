@@ -3940,7 +3940,11 @@ mod tests {
         use slate_core::settings::ThemeChoice;
         let larger = Settings { note_text_size: 22, ..Settings::default() };
         let changes: [(&str, &dyn Fn(HWND)); 3] = [
-            ("theme", &|doc| set_theme(doc, Theme::pick(ThemeChoice::Dark))),
+            // Both, since one of them is what it already has.
+            ("theme", &|doc| {
+                set_theme(doc, Theme::pick(ThemeChoice::Dark));
+                set_theme(doc, Theme::pick(ThemeChoice::Light));
+            }),
             ("text size", &|doc| apply_settings(doc, &larger)),
             ("screen scale", &dpi_changed),
         ];

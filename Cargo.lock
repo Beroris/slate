@@ -266,7 +266,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "slate-core"
-version = "1.2.0"
+version = "1.2.1-trial.1"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "slate-data"
-version = "1.2.0"
+version = "1.2.1-trial.1"
 dependencies = [
  "rusqlite",
  "slate-core",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "slate-windows"
-version = "1.2.0"
+version = "1.2.1-trial.1"
 dependencies = [
  "embed-resource",
  "slate-core",

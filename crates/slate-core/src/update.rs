@@ -96,18 +96,25 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
+/// Whether the release `version` should replace `current`. A trial build, such as
+/// "1.2.1-trial.1", comes before the release it leads up to and after every earlier one.
+fn is_newer(version: (u64, u64, u64), current: &str) -> bool {
+    let (number, trial) = match current.split_once('-') {
+        Some((number, _)) => (number, true),
+        None => (current, false),
+    };
+    parse_version(number).is_some_and(|current| version > current || (trial && version == current))
+}
+
 /// Reads GitHub's answer for the latest release. `Ok(None)` when it isn't newer than `current`.
 pub fn parse_release(json: &[u8], kind: Kind, current: &str) -> Result<Option<Release>, String> {
     let release: ReleaseJson = serde_json::from_slice(json).map_err(|_| "GitHub's answer didn't make sense.".to_string())?;
     if release.draft || release.prerelease {
         return Ok(None);
     }
-    let (Some(version), Some(current)) = (parse_version(&release.tag_name), parse_version(current)) else {
+    let Some(version) = parse_version(&release.tag_name).filter(|&version| is_newer(version, current)) else {
         return Ok(None);
     };
-    if version <= current {
-        return Ok(None);
-    }
     let download = kind.asset_suffix().and_then(|suffix| {
         release
             .assets
@@ -167,6 +174,15 @@ mod tests {
         assert_eq!(parse_release(&answer("v1.1.0", r#""draft":true,"#), Kind::Installed, "1.0.0"), Ok(None));
         assert_eq!(parse_release(&answer("v1.1.0-rc1", ""), Kind::Installed, "1.0.0"), Ok(None));
         assert!(parse_release(b"not json", Kind::Installed, "1.0.0").is_err());
+    }
+
+    #[test]
+    fn a_trial_is_replaced_only_by_the_release_it_leads_to() {
+        let offered = |tag: &str| parse_release(&answer(tag, ""), Kind::Installed, "1.2.1-trial.1").unwrap().map(|r| r.version);
+        assert_eq!(offered("v1.2.0"), None);
+        assert_eq!(offered("v1.1.9"), None);
+        assert_eq!(offered("v1.2.1").as_deref(), Some("1.2.1"));
+        assert_eq!(offered("v1.3.0").as_deref(), Some("1.3.0"));
     }
 
     #[test]
