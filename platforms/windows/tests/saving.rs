@@ -423,7 +423,7 @@ fn closing_a_tab_asks_and_does_as_its_told() {
 }
 
 /// Makes saving fail partway. Another program shares the file for writing but not deleting, so it
-/// can't be swapped, and locks what's in it, so writing over it stops once the file has grown.
+/// can't be swapped, and locks what's in it, so writing over it stops, after the file has grown if it has to.
 fn block_writing(file: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(file).unwrap();
@@ -614,6 +614,7 @@ fn text_given_up_by_reloading_doesnt_come_back() {
     held.unlock().unwrap();
     drop(held);
     slate.back_up();
+    assert_eq!(place.backups(), 1, "the tab is unsaved");
     slate.crash();
     assert_eq!(place.start().text(), "theirs, longer");
 }
