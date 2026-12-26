@@ -841,7 +841,7 @@ fn block_at(tom: &ITextDocument, unit: i32) -> Block {
 }
 
 fn is_mono(font: &ITextFont) -> bool {
-    unsafe { font.GetName().is_ok_and(|name| name.to_string() == gfx::mono_face()) }
+    unsafe { font.GetName().is_ok_and(|name| name == gfx::mono_face()) }
 }
 
 /// Calls `each` for every stretch of one formatting in units `from..to`.
@@ -2663,7 +2663,7 @@ unsafe fn paint_gutter(state: &Doc, dc: HDC, width: i32, bottom: i32) {
             if point.y > bottom {
                 break;
             }
-            let starts = !wrap || unit == 0 || tom.Range(unit - 1, unit).and_then(|r| r.GetText()).is_ok_and(|t| t.to_string() == "\r");
+            let starts = !wrap || unit == 0 || tom.Range(unit - 1, unit).and_then(|r| r.GetText()).is_ok_and(|t| t == "\r");
             if !starts {
                 continue;
             }

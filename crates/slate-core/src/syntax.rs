@@ -428,7 +428,7 @@ fn starts_with_at(chars: &[char], at: usize, pattern: &str, case_insensitive: bo
     let mut index = at;
     for p in pattern.chars() {
         let Some(&c) = chars.get(index) else { return false };
-        let same = if case_insensitive { c.to_ascii_lowercase() == p.to_ascii_lowercase() } else { c == p };
+        let same = if case_insensitive { c.eq_ignore_ascii_case(&p) } else { c == p };
         if !same {
             return false;
         }
