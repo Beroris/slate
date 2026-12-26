@@ -44,7 +44,7 @@ they are. The Windows layer is the only part that knows about RichEdit or GDI.
 | `syntax` | A small hand-written scanner per language family (C-like, Python, shell, SQL, JSON, YAML, INI and TOML, XML and HTML, CSS, CSV, logs). It has no regex or grammar files, and lines over 4,000 characters stay plain. |
 | `text_file` | Reads bytes as text and writes it back: BOM sniffing, UTF-16 without a BOM, valid UTF-8, then Windows-1252. It remembers the encoding and line endings, flags mixed endings, binary-looking content and lossy reads, and refuses to write a character the encoding can't hold. |
 | `preview` | Turns a Markdown file into the page its preview shows, each block marked with the line of text it came from, and holds the policy that keeps that page from running anything. |
-| `settings` | One JSON file. Anything missing or broken falls back to its default. It also holds the session (open tabs, with hot-exit backups). |
+| `settings` | One JSON file. Anything missing falls back to its default. A damaged file is copied to `settings.damaged.json`, and every backup opens as a draft, since nothing says whose they are any more. It also holds the session (open tabs, with hot-exit backups). |
 
 ### slate-data
 
@@ -67,7 +67,7 @@ nothing when the body hasn't changed.
 | `app/page.rs` | The settings page, painted in place of the window's contents while it's open: a rail of four pages (General, Editor, Windows, About) like the suite's other apps, and plain rows split by hairlines. |
 | `app.rs` | The main window. It paints the sidebar, tab strip, find bar and empty state into one buffer. Its child windows are only the text fields and the documents. It handles menus, shortcuts, the session, hot exit and changes on disk. |
 | `doc.rs` | One tab: a child window holding a RichEdit, a line-number gutter and a status bar. It's either a note or a file. |
-| `saver.rs` | Saves notes on their own thread, with their own SQLite connection, so typing never waits on the disk. Several queued saves of one note collapse to the newest. |
+| `saver.rs` | Saves notes on their own thread, with their own SQLite connection, so typing never waits on the disk. Several queued saves of one note collapse to the newest. A save that fails is tried again every 3 seconds. |
 | `update.rs` | New versions from GitHub releases: a daily look, a checked download, and Setup's update mode or a swapped portable exe (see "Updating"). |
 | `menu.rs` | Slate's own menus, submenus and drop-down lists: rounded panels that never take the focus, hold the mouse and run their own message loop until something's chosen. |
 | `dialog.rs` | Slate's own questions and messages, in place of Windows' message boxes, and silent. |
@@ -75,7 +75,7 @@ nothing when the body hasn't changed.
 | `text.rs` | Draws the interface's text with DirectWrite, with Geist read from memory at any weight. GDI is the fallback. |
 | `file_icon.rs` | Which page icon (light or dark) text files get in File Explorer: the "Dark file icons" setting rewrites the file type's DefaultIcon. |
 | `startup.rs` | "Start Slate when I sign in": the Run-key value the installer's option writes too. |
-| `files.rs` | Safe writes (a temp file beside the target, then `ReplaceFileW`), the open and save dialogs, and dropped files. |
+| `files.rs` | Safe writes (a temp file beside the target, flushed to the disk, then `ReplaceFileW`; if the target ends up damaged, the temp file stays and the error names it), the open and save dialogs, and dropped files. |
 | `gfx.rs`, `theme.rs` | Fonts (Geist built in, privately loaded), colours, smooth shapes and icons through GDI+, and double-buffered painting. |
 
 ## Decisions
@@ -101,9 +101,18 @@ unsaved file to `backups\`, then reopens them next time with the changes still u
 also written every 15 seconds while there are unsaved changes, so a crash loses little. Only closing
 a single tab with unsaved changes asks.
 
-**Changes on disk.** When Slate is switched back to, or a tab is chosen, the file's modified time and
+A note whose save fails is tried again every 3 seconds, even after its tab has closed. Until that
+works, its text is also in `backups\note-<id>-<n>.txt`. If neither place can take it, Slate asks
+before closing. Slate never sweeps that folder: at the next start, a note's file there becomes a
+note of its own, and any other backup the session doesn't mention opens as a draft.
+
+**Changes on disk.** When Slate is switched back to, a tab is chosen or a file is saved, the file's modified time and
 size are checked. A tab with no unsaved changes reloads quietly. One with changes asks, defaulting
 to keeping yours. A file that's been deleted stays open, marked unsaved.
+
+**The control holds the formatting.** A formatted note is saved from what its text control shows, so
+anything that resets the look of all the text (theme, text size, screen scale) must go through
+`keeping_formatting`, or bold, italic and code are lost from the note itself.
 
 **Saving keeps what was there.** Saving keeps the file's encoding, BOM and line endings, which can be
 changed from the status bar. If Windows-1252 can't hold a character, Slate offers UTF-8 instead.
@@ -170,11 +179,32 @@ process's working set about 1.5–6 s after launch.
 | Open a 20 MB log (not coloured) | 1.1 s, 75 MB working set |
 | `slate.exe`, release | 3.0 MB (SQLite and Geist included) |
 
-Not measured yet: typing latency in very large files, files over 100 MB, and long sessions.
+1.2.0 against 1.2.1-trial.1, in the Windows 11 test VM on 2026-12-24. Other VMs were busy, so read
+these as rough. Where there are two figures, they are two rounds of the same test. "1.2.0" is its code
+with the timing points added.
+
+| What | 1.2.0 | 1.2.1-trial.1 |
+| --- | --- | --- |
+| Restyle after a key in a 3000-line note, median | 22.1, 22.8 ms | 4.0, 2.8 ms |
+| The same, slowest key | 31.3, 42.9 ms | 5.1, 4.3 ms |
+| Processor time per key in that note | 26.8, 29.2 ms | 7.7, 5.4 ms |
+| Start to ready with a short note, median of 12 | 203 ms | 203 ms |
+| Start to ready with that long note, median of 12 | 826 ms | 842 ms |
+| Search 2000 notes, per letter | 72, 72 ms | 94, 80 ms |
+| Open a 2 MB Rust file | 1082, 921 ms | 426, 401 ms |
+| Open a 20 MB log | 3.1, 2.2 s | 2.2, 2.3 s |
+| Settings file writes in 45 s, left alone | 3 | 1 |
+| `slate.exe`, release | 4.07 MB | 4.30 MB |
+
+The starts alternated between the two versions, so the 16 ms on the long note is within the noise. An
+earlier run, disturbed by a memory test on the same PC, had the 2 MB file at 535 and 375 ms before
+and 428 and 659 ms after, so that gain is not certain. The same run had search at 93 and 84 ms before
+and 76 and 96 ms after, so search is no faster and may be slightly slower.
+
+Not measured yet: typing latency in files over 2 MB, files over 100 MB, and long sessions.
 
 ## Known gaps
 
-- Raw strings spanning several lines (Rust `r#"…"#`, for example) are coloured as code inside.
 - Find is plain text (no regular expressions) and searches the current tab only.
 
 ## Installing

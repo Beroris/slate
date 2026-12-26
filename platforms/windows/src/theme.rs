@@ -81,10 +81,10 @@ const DARK: Theme = Theme {
     warning: Rgb(0xf5, 0xb0, 0x42),
     keyword: Rgb(196, 160, 255),
     string: Rgb(152, 211, 150),
-    comment: Rgb(112, 118, 132),
+    comment: Rgb(0x84, 0x84, 0x84),
     number: Rgb(247, 168, 110),
     kind: Rgb(110, 196, 240),
-    punct: Rgb(150, 150, 164),
+    punct: Rgb(0x9a, 0x9a, 0x9a),
     high_contrast: false,
 };
 
@@ -113,10 +113,10 @@ const LIGHT: Theme = Theme {
     warning: Rgb(0xce, 0x7a, 0x06),
     keyword: Rgb(124, 58, 237),
     string: Rgb(21, 128, 61),
-    comment: Rgb(132, 136, 148),
+    comment: Rgb(0x73, 0x73, 0x73),
     number: Rgb(194, 65, 12),
     kind: Rgb(3, 105, 161),
-    punct: Rgb(100, 100, 112),
+    punct: Rgb(0x66, 0x66, 0x66),
     high_contrast: false,
 };
 

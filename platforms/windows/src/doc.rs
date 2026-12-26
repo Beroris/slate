@@ -12,17 +12,16 @@
 //! files, the encoding, line endings, language and indentation, each of which can be clicked.
 
 use crate::gfx::{self, Rgb};
-use crate::saver::{SaveReq, WM_NOTE_SAVED};
+use crate::saver::{SaveQueue, WM_NOTE_SAVED};
 use crate::theme::Theme;
 use crate::util::{SendHwnd, key_held, scale, wide};
 use slate_core::markdown::{self as md, Look, Tone};
 use slate_core::rich_text::{self as rt, Block, Flag, RichLine, Style as RStyle};
-use slate_core::settings::Settings;
+use slate_core::settings::{FileStamp, Settings};
 use slate_core::syntax::{self, Language};
 use slate_core::text_file::{self, Decoded, Encoding, LineEnding};
 use slate_core::vim_text::{Buffer, Env, Key, Mode, Place, Request, Vim};
 use std::collections::HashMap;
-use std::sync::mpsc::Sender;
 use std::time::{Instant, SystemTime};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -82,7 +81,7 @@ pub struct FileFacts {
     pub lossy: bool,
     pub language: Language,
     /// The file on disk as last read or written, to notice when something else changes it.
-    pub stamp: Option<(SystemTime, u64)>,
+    pub stamp: Option<Stamp>,
 }
 
 impl Default for FileFacts {
@@ -93,15 +92,19 @@ impl Default for FileFacts {
 
 pub struct Context {
     pub main: HWND,
-    pub saver: Sender<SaveReq>,
+    pub saver: SaveQueue,
     pub theme: Theme,
     pub settings: Settings,
 }
 
+/// When a file was last modified, and its length.
+pub type Stamp = (SystemTime, u64);
+
 /// How the text of a new document arrives.
 pub enum Content<'a> {
     Note(&'a str),
-    File(Decoded),
+    /// A file's text, and its stamp from just before it was read.
+    File(Decoded, Option<Stamp>),
     Empty,
 }
 
@@ -142,7 +145,7 @@ struct Doc {
     original_edit_proc: isize,
     self_handle: SendHwnd,
     main: HWND,
-    saver: Sender<SaveReq>,
+    saver: SaveQueue,
     theme: Theme,
     settings: Settings,
     tom: Option<ITextDocument>,
@@ -152,6 +155,11 @@ struct Doc {
     prose: bool,
     styler: Styler,
     styling: bool,
+    /// A typed character is on its way into the text.
+    typing: bool,
+    /// Something other than plain typing changed the text since the last restyle, so any line may
+    /// have become another kind.
+    check_kinds: bool,
     restyle_posted: bool,
     /// How far down the text was scrolled when the main window was last told.
     seen_scroll: i32,
@@ -176,6 +184,8 @@ struct Doc {
     spaces: bool,
     title: String,
     status_hits: Vec<(RECT, StatusItem)>,
+    /// The status bar item under the pointer.
+    status_hover: Option<StatusItem>,
     /// A message in the status bar until the next change, such as "Reloaded".
     notice: Option<String>,
     /// Counts changes, so a backup is written only when there's something new.
@@ -226,12 +236,13 @@ impl Doc {
             return;
         }
         self.dirty = false;
+        let started = Instant::now();
         let body = self.body();
+        crate::util::trace_since("note read for saving", started);
         self.title = note_title(&body);
         self.save_state = SaveState::Saving;
-        if self.saver.send(SaveReq::Note { id, body, doc: self.self_handle }).is_err() {
+        if !self.saver.save(id, body, self.self_handle) {
             self.save_state = SaveState::Failed;
-            self.dirty = true;
         }
         self.tell_main();
     }
@@ -279,13 +290,13 @@ fn read_text(edit: HWND) -> String {
             lpUsedDefChar: std::ptr::null_mut(),
         };
         let copied = SendMessageW(edit, EM_GETTEXTEX, Some(WPARAM(&request as *const _ as usize)), Some(LPARAM(buffer.as_mut_ptr() as isize))).0.max(0) as usize;
-        let mut units16: Vec<u16> = buffer[..copied.min(units)].to_vec();
-        for unit in &mut units16 {
+        buffer.truncate(copied.min(units));
+        for unit in &mut buffer {
             if *unit == b'\r' as u16 {
                 *unit = b'\n' as u16;
             }
         }
-        String::from_utf16_lossy(&units16)
+        String::from_utf16_lossy(&buffer)
     }
 }
 
@@ -395,6 +406,8 @@ fn paragraph_of(tom: &ITextDocument, unit: i32) -> (usize, i32) {
 #[derive(Default)]
 struct Styler {
     lines: Vec<(String, md::Line)>,
+    /// Where each of `lines` starts, in units.
+    starts: Vec<i32>,
     fonts: HashMap<Look, ITextFont>,
     paras: HashMap<u8, ITextPara>,
     /// With formatting on: each line's text and kind, as of the last restyle.
@@ -529,9 +542,15 @@ fn style_line(styler: &mut Styler, tom: &ITextDocument, start: i32, line: &str, 
             return;
         }
         for_runs(tom, start, start + length, |_, _, font| {
-            if is_mono(font) {
+            let face = font.GetName().map(|name| name.to_string()).unwrap_or_default();
+            if face == gfx::mono_face() {
                 let _ = font.SetBackColor(back(Some(theme.code_back())));
                 let _ = font.SetSize(points * 0.92);
+            } else if face == gfx::box_face() && face != gfx::ui_face() {
+                // Text typed beside a task's box, or left when it stopped being one, takes after
+                // the box. The box itself gets its face back below.
+                let _ = font.SetName(&BSTR::from(gfx::ui_face()));
+                let _ = font.SetSpacing(0.0);
             }
         });
         if block == Block::Text {
@@ -546,6 +565,10 @@ fn style_line(styler: &mut Styler, tom: &ITextDocument, start: i32, line: &str, 
                     let _ = font.SetStrikeThrough(tomFalse.0);
                 }
                 if matches!(item.kind, rt::ItemKind::Task { .. }) {
+                    if let Some(font) = font_of(at(item.indent), at(item.indent + 1)) {
+                        let _ = font.SetName(&BSTR::from(gfx::box_face()));
+                        let _ = font.SetSpacing(points * 0.12);
+                    }
                     if let Some(font) = font_of(at(item.content), start + length) {
                         let _ = font.SetStrikeThrough(if done { tomTrue.0 } else { tomFalse.0 });
                         if done {
@@ -567,35 +590,53 @@ fn style_line(styler: &mut Styler, tom: &ITextDocument, start: i32, line: &str, 
 /// Restyles a formatted note's lines whose text or kind changed, or all of them.
 fn restyle_formatted(state: &mut Doc, text: String, all: bool) {
     let Some(tom) = state.tom.clone() else { return };
-    let mut starts = Vec::new();
+    let check_kinds = std::mem::take(&mut state.check_kinds);
+    // Asking the control what kind every line is takes far longer than anything else here. After
+    // plain typing within a line, no other line can have changed kind, so only that one is asked.
+    let typed_only = !all && !check_kinds && state.styler.rich.len() == state.lines;
+    let mut changed: Vec<(usize, i32)> = Vec::new();
     let mut at = 0;
-    let lines: Vec<(String, Block)> = text
-        .split('\n')
-        .map(|line| {
-            starts.push(at);
-            let entry = (line.to_string(), block_at(&tom, at));
+    if typed_only {
+        for (index, line) in text.split('\n').enumerate() {
+            let entry = &mut state.styler.rich[index];
+            if entry.0 != line {
+                *entry = (line.to_string(), block_at(&tom, at));
+                changed.push((index, at));
+            }
             at += units(line) + 1;
-            entry
-        })
-        .collect();
-    let (first, end) = if all { (0, lines.len()) } else { changed_range(&state.styler.rich, &lines) };
+        }
+    } else {
+        let mut starts = Vec::with_capacity(state.lines);
+        let lines: Vec<(String, Block)> = text
+            .split('\n')
+            .map(|line| {
+                starts.push(at);
+                let entry = (line.to_string(), block_at(&tom, at));
+                at += units(line) + 1;
+                entry
+            })
+            .collect();
+        let (first, end) = if all { (0, lines.len()) } else { changed_range(&state.styler.rich, &lines) };
+        changed.extend((first..end).map(|index| (index, starts[index])));
+        state.styler.rich = lines;
+    }
     state.text = text;
-    if first < end {
+    if !changed.is_empty() {
         let size = state.text_size();
         let theme = state.theme;
         state.styling = true;
         unsafe {
             let _ = tom.Undo(tomSuspend.0);
             let _ = tom.Freeze();
-            for index in first..end {
-                style_line(&mut state.styler, &tom, starts[index], &lines[index].0, lines[index].1, &theme, size);
+            for (index, start) in changed {
+                let (line, block) = state.styler.rich[index].clone();
+                style_line(&mut state.styler, &tom, start, &line, block, &theme, size);
             }
             let _ = tom.Unfreeze();
             let _ = tom.Undo(tomResume.0);
         }
         state.styling = false;
     }
-    state.styler.rich = lines;
 }
 
 /// The lines `first..end` of `new` that differ from `old`, matching from both ends.
@@ -627,6 +668,7 @@ fn plain_lines(text: &str) -> Vec<md::Line> {
 fn restyle(hwnd: HWND, all: bool) {
     let Some(state) = doc_state(hwnd) else { return };
     state.restyle_posted = false;
+    let started = Instant::now();
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_RESTYLE);
     }
@@ -641,6 +683,7 @@ fn restyle(hwnd: HWND, all: bool) {
     state.lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
     if state.formatted {
         restyle_formatted(state, text, all);
+        crate::util::trace_since("note styled", started);
         return;
     }
     let looks = match (state.is_note(), state.facts.language) {
@@ -668,8 +711,18 @@ fn restyle(hwnd: HWND, all: bool) {
     }
     state.pending_count = pending.iter().filter(|p| **p).count();
     state.pending = pending;
+    let mut at = 0i32;
+    state.styler.starts = lines
+        .iter()
+        .map(|(line, _)| {
+            let start = at;
+            at += units(line) + 1;
+            start
+        })
+        .collect();
     state.styler.lines = lines;
     style_visible(hwnd);
+    crate::util::trace_since("file styled", started);
 }
 
 /// The lines on screen, with a margin.
@@ -710,13 +763,6 @@ fn style_pending(state: &mut Doc, range: std::ops::Range<usize>, budget: usize, 
     if waiting.is_empty() {
         return 0;
     }
-    // Where each line starts.
-    let mut starts = Vec::with_capacity(state.styler.lines.len());
-    let mut at = 0i32;
-    for (line, _) in &state.styler.lines {
-        starts.push(at);
-        at += units(line) + 1;
-    }
     let size = state.text_size();
     let theme = state.theme;
     let base = if state.prose { gfx::ui_face() } else { gfx::mono_face() };
@@ -731,7 +777,7 @@ fn style_pending(state: &mut Doc, range: std::ops::Range<usize>, budget: usize, 
                 break;
             }
             let (line, look) = state.styler.lines[index].clone();
-            let start = starts[index];
+            let start = state.styler.starts[index];
             for run in &look.runs {
                 if let (Ok(range), Some(font)) = (tom.Range(start + run.start as i32, start + run.end as i32), state.styler.font(&tom, run.look, &theme, size, base)) {
                     let _ = range.SetFont(&font);
@@ -2097,7 +2143,12 @@ unsafe extern "system" fn edit_proc(edit: HWND, message: u32, wparam: WPARAM, lp
                 if let Some(result) = char_typed(parent, wparam.0 as u32) {
                     return result;
                 }
+                // Backspace too: joining two lines changes how many there are, which is checked.
+                state.typing = wparam.0 >= 0x20 || wparam.0 == 0x08;
                 let result = CallWindowProcW(original, edit, message, wparam, lparam);
+                if let Some(state) = doc_state(parent) {
+                    state.typing = false;
+                }
                 if let Some(typed) = char::from_u32(wparam.0 as u32) {
                     after_typed(parent, typed);
                 }
@@ -2670,7 +2721,7 @@ unsafe fn paint_status(state: &mut Doc, dc: HDC, rect: RECT, px: impl Fn(i32) ->
         // Left: what's worth knowing about the save.
         let (message, color) = match (&state.kind, state.save_state) {
             (_, _) if state.notice.is_some() => (state.notice.clone().unwrap_or_default(), theme.secondary),
-            (Kind::Note { .. }, SaveState::Failed) => ("Couldn't save. Trying again as you type.".to_string(), theme.danger),
+            (Kind::Note { .. }, SaveState::Failed) => ("Couldn't save. Trying again\u{2026}".to_string(), theme.danger),
             (Kind::File { .. }, _) if state.facts.lossy => ("Some characters couldn't be read".to_string(), theme.warning),
             (Kind::File { .. }, _) if state.facts.mixed_endings => ("Mixed line endings".to_string(), theme.tertiary),
             _ => (String::new(), theme.tertiary),
@@ -2707,10 +2758,17 @@ unsafe fn paint_status(state: &mut Doc, dc: HDC, rect: RECT, px: impl Fn(i32) ->
                 break;
             }
             let area = RECT { left: right - width, right, ..rect };
-            gfx::text(dc, label, &area, if item.is_some() { theme.secondary } else { theme.tertiary }, DT_RIGHT);
+            let mut ink = theme.tertiary;
             if let Some(item) = item {
-                state.status_hits.push((RECT { left: area.left - px(6), right: area.right + px(6), ..area }, *item));
+                let hit = RECT { left: area.left - px(7), right: area.right + px(7), ..area };
+                ink = theme.secondary;
+                if state.status_hover == Some(*item) {
+                    gfx::round_rect(dc, &RECT { top: hit.top + px(4), bottom: hit.bottom - px(3), ..hit }, px(10), theme.selection);
+                    ink = theme.text;
+                }
+                state.status_hits.push((hit, *item));
             }
+            gfx::text(dc, label, &area, ink, DT_RIGHT);
             right -= width + gap;
         }
         // The message has what's left over, and is cut short rather than drawn over.
@@ -2903,9 +2961,10 @@ fn reopen_with(hwnd: HWND, encoding: Encoding) {
     if state.dirty && !crate::dialog::confirm(hwnd, question, "Reopen", "Cancel", true) {
         return;
     }
+    let stamp = file_stamp(&path);
     let Ok(bytes) = std::fs::read(&path) else { return };
     let decoded = text_file::decode_as(&bytes, encoding);
-    load_file(hwnd, decoded, file_stamp(&path));
+    load_file(hwnd, decoded, stamp);
 }
 
 unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2931,6 +2990,24 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 status_click(hwnd, crate::util::loword(lparam.0), crate::util::hiword(lparam.0));
                 LRESULT(0)
             }
+            WM_MOUSEMOVE => {
+                let (x, y) = (crate::util::loword(lparam.0), crate::util::hiword(lparam.0));
+                if let Some(state) = doc_state(hwnd) {
+                    let over = state.status_hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|(_, item)| *item);
+                    if over != state.status_hover {
+                        state.status_hover = over;
+                        refresh_status(hwnd);
+                    }
+                    crate::util::track_leave(hwnd);
+                }
+                LRESULT(0)
+            }
+            crate::util::WM_MOUSELEAVE => {
+                if doc_state(hwnd).is_some_and(|state| state.status_hover.take().is_some()) {
+                    refresh_status(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_SETCURSOR => {
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);
@@ -2946,6 +3023,7 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                         if !state.styling {
                             let was_dirty = state.dirty;
                             state.edits += 1;
+                            state.check_kinds |= !state.typing;
                             state.dirty = true;
                             state.notice = None;
                             if state.is_note() {
@@ -3027,15 +3105,10 @@ unsafe extern "system" fn doc_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
             WM_NOTE_SAVED => {
-                if let Some(state) = doc_state(hwnd) {
-                    if wparam.0 != 0 {
-                        if state.save_state == SaveState::Saving {
-                            state.save_state = SaveState::Saved;
-                        }
-                    } else {
-                        state.save_state = SaveState::Failed;
-                        state.dirty = true;
-                    }
+                // Windows reuses handles, so this may be about a tab that has closed.
+                if let Some(state) = doc_state(hwnd).filter(|state| matches!(state.kind, Kind::Note { id } if id as isize == lparam.0)) {
+                    // After a failure the saver keeps trying, and says when it worked.
+                    state.save_state = if wparam.0 != 0 { SaveState::Saved } else { SaveState::Failed };
                     state.tell_main();
                     refresh_status(hwnd);
                 }
@@ -3074,7 +3147,9 @@ fn register_class() {
     });
 }
 
-fn file_stamp(path: &str) -> Option<(SystemTime, u64)> {
+/// The file as it is now. Taken before the file is read, so a change made while it's being read or
+/// asked about is noticed afterwards.
+pub fn file_stamp(path: &str) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
@@ -3090,11 +3165,35 @@ fn reset_fonts(state: &mut Doc) {
     let size = state.text_size() as i32;
     state.font = gfx::create_font(face, scale(size, dpi), 400);
     state.gutter_font = gfx::create_font(gfx::mono_face(), scale(state.settings.code_text_size as i32, dpi), 400);
-    unsafe {
-        SendMessageW(state.edit, WM_SETFONT, Some(WPARAM(state.font.0 as usize)), Some(LPARAM(0)));
-    }
-    set_default_format(state);
+    keeping_formatting(state, |state| {
+        unsafe {
+            SendMessageW(state.edit, WM_SETFONT, Some(WPARAM(state.font.0 as usize)), Some(LPARAM(0)));
+        }
+        set_default_format(state);
+    });
     state.styler.clear();
+}
+
+/// Makes a change that resets how all the text looks, then puts back a formatted note's bold,
+/// italic, strikethrough and code. The note is saved from what the control holds, so without
+/// this they'd be gone from the note too. None of it can be undone or counts as an edit.
+fn keeping_formatting(state: &mut Doc, change: impl FnOnce(&Doc)) {
+    let lines = if state.formatted { read_lines(state) } else { Vec::new() };
+    let styling = std::mem::replace(&mut state.styling, true);
+    let tom = state.tom.clone();
+    unsafe {
+        if let Some(tom) = tom.as_ref() {
+            let _ = tom.Undo(tomSuspend.0);
+        }
+        change(state);
+        if let Some(tom) = tom.as_ref() {
+            let _ = tom.Freeze();
+            apply_lines(tom, 0, &lines, true);
+            let _ = tom.Unfreeze();
+            let _ = tom.Undo(tomResume.0);
+        }
+    }
+    state.styling = styling;
 }
 
 /// What text looks like before it's styled, and what typing into an empty document gives.
@@ -3167,7 +3266,7 @@ fn detect_indent(text: &str, default_size: u8, default_spaces: bool) -> (u8, boo
 }
 
 /// Puts a file's text in, as it was read.
-fn load_file(hwnd: HWND, decoded: Decoded, stamp: Option<(SystemTime, u64)>) {
+fn load_file(hwnd: HWND, decoded: Decoded, stamp: Option<Stamp>) {
     let Some(state) = doc_state(hwnd) else { return };
     state.facts.encoding = decoded.encoding;
     state.facts.line_ending = decoded.line_ending;
@@ -3180,6 +3279,8 @@ fn load_file(hwnd: HWND, decoded: Decoded, stamp: Option<(SystemTime, u64)>) {
     state.plain = decoded.text.len() > COLOUR_LIMIT;
     put_text(hwnd, &decoded.text);
     if let Some(state) = doc_state(hwnd) {
+        // A backup of the text that was here before isn't one of this.
+        state.edits += 1;
         state.dirty = false;
         state.tell_main();
     }
@@ -3284,6 +3385,8 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
             prose,
             styler: Styler::default(),
             styling: false,
+            typing: false,
+            check_kinds: true,
             restyle_posted: false,
             seen_scroll: 0,
             glide: None,
@@ -3301,6 +3404,7 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
             spaces: context.settings.insert_spaces,
             title,
             status_hits: Vec::new(),
+            status_hover: None,
             notice: None,
             edits: 0,
         });
@@ -3310,13 +3414,7 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
         apply_wrap(state);
         match content {
             Content::Note(body) => put_text(hwnd, body),
-            Content::File(decoded) => {
-                let stamp = match &doc_state(hwnd)?.kind {
-                    Kind::File { path: Some(path) } => file_stamp(path),
-                    _ => None,
-                };
-                load_file(hwnd, decoded, stamp);
-            }
+            Content::File(decoded, stamp) => load_file(hwnd, decoded, stamp),
             Content::Empty => put_text(hwnd, ""),
         }
         layout(hwnd);
@@ -3398,7 +3496,20 @@ pub fn save_file(hwnd: HWND, path: Option<&str>) -> Result<(), SaveError> {
     };
     let text = read_text(state.edit);
     let bytes = text_file::encode(&text, state.facts.encoding, state.facts.line_ending).map_err(|e| SaveError::Unencodable { character: e.character, line: e.line })?;
-    crate::files::write_replacing(&target, &bytes).map_err(|e| SaveError::Io(e.to_string()))?;
+    let before = file_stamp(&target);
+    if let Err(error) = crate::files::write_replacing(&target, &bytes) {
+        // Putting the old text back changes the file's time, which isn't another program's doing.
+        let own = matches!(&state.kind, Kind::File { path: Some(own) } if own.eq_ignore_ascii_case(&target));
+        if error.touched && own && before.is_some() && before == state.facts.stamp {
+            state.facts.stamp = file_stamp(&target);
+        }
+        // The file may be damaged or gone now, and this tab the only place with its text.
+        let gone = before.is_some() && file_stamp(&target).is_none();
+        if own && (error.touched || gone) {
+            mark_changed(hwnd);
+        }
+        return Err(SaveError::Io(error.to_string()));
+    }
     let renamed = path.is_some() && !matches!(&state.kind, Kind::File { path: Some(p) } if p.eq_ignore_ascii_case(&target));
     state.kind = Kind::File { path: Some(target.clone()) };
     state.facts.stamp = file_stamp(&target);
@@ -3436,7 +3547,7 @@ pub fn check_disk(hwnd: HWND) -> Disk {
     let Kind::File { path: Some(path) } = &state.kind else { return Disk::Same };
     match (file_stamp(path), state.facts.stamp) {
         (None, Some(_)) => Disk::Gone,
-        (Some(now), Some(then)) if now != then => Disk::Changed,
+        (Some(now), then) if Some(now) != then => Disk::Changed,
         _ => Disk::Same,
     }
 }
@@ -3444,6 +3555,7 @@ pub fn check_disk(hwnd: HWND) -> Disk {
 /// Takes in what's on disk now, keeping the caret where it was.
 pub fn reload(hwnd: HWND) -> bool {
     let Some(path) = file_path(hwnd) else { return false };
+    let stamp = file_stamp(&path);
     let Ok(bytes) = std::fs::read(&path) else { return false };
     let Some(state) = doc_state(hwnd) else { return false };
     let decoded = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
@@ -3452,7 +3564,7 @@ pub fn reload(hwnd: HWND) -> bool {
         text_file::decode_as(&bytes, state.facts.encoding)
     };
     let first_line = unsafe { SendMessageW(state.edit, EM_GETFIRSTVISIBLELINE, None, None).0 };
-    load_file(hwnd, decoded, file_stamp(&path));
+    load_file(hwnd, decoded, stamp);
     if let Some(state) = doc_state(hwnd) {
         unsafe {
             SendMessageW(state.edit, EM_LINESCROLL, Some(WPARAM(0)), Some(LPARAM(first_line)));
@@ -3463,12 +3575,27 @@ pub fn reload(hwnd: HWND) -> bool {
     true
 }
 
-/// Remembers the file as it is on disk now, after the user chose to keep their version.
-pub fn accept_disk(hwnd: HWND) {
+/// Remembers the file as it was at `seen`, after the user chose to keep their version. A change
+/// since then is asked about too.
+pub fn accept_disk(hwnd: HWND, seen: Option<Stamp>) {
     if let Some(state) = doc_state(hwnd) {
-        if let Kind::File { path: Some(path) } = &state.kind {
-            state.facts.stamp = file_stamp(path);
-        }
+        state.facts.stamp = seen;
+    }
+}
+
+/// The file as it was last read or written, for the session. All zero if it had gone.
+pub fn stamp(hwnd: HWND) -> Option<FileStamp> {
+    let Some((time, length)) = doc_state(hwnd)?.facts.stamp else { return Some(FileStamp::default()) };
+    let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(FileStamp { seconds: since.as_secs(), nanos: since.subsec_nanos(), length })
+}
+
+/// Unsaved text comes from the file as it was at `stamp`, so a change since then is asked about.
+pub fn set_stamp(hwnd: HWND, stamp: FileStamp) {
+    if let Some(state) = doc_state(hwnd) {
+        let since = std::time::Duration::from_secs(stamp.seconds).checked_add(std::time::Duration::from_nanos(stamp.nanos.into()));
+        let time = since.and_then(|since| SystemTime::UNIX_EPOCH.checked_add(since)).filter(|_| stamp != FileStamp::default());
+        state.facts.stamp = time.map(|time| (time, stamp.length));
     }
 }
 
@@ -3499,11 +3626,13 @@ pub fn set_caret(hwnd: HWND, unit: u32) {
 
 pub fn set_theme(hwnd: HWND, theme: Theme) {
     let Some(state) = doc_state(hwnd) else { return };
+    // Windows says its colours changed more often than they do.
+    if state.theme == theme {
+        return;
+    }
     state.theme = theme;
     // New colours aren't an edit: the file is no more unsaved than it was.
-    state.styling = true;
-    set_default_format(state);
-    state.styling = false;
+    keeping_formatting(state, set_default_format);
     state.styler.clear();
     state.pending.clear();
     restyle(hwnd, true);
@@ -3770,5 +3899,131 @@ mod tests {
         assert_eq!(vim_key_for(0x52, false), None);
         assert_eq!(vim_key_for(VK_OEM_4.0, true), Some(Key::Esc));
     }
-}
 
+    /// A document with a real text control in it, in a window nobody sees.
+    fn open(kind: Kind, content: Content) -> (HWND, crate::saver::Saver) {
+        let dir = std::env::temp_dir().join(format!("slate-doc-{}", std::process::id()));
+        open_with(kind, content, &dir.join("missing"))
+    }
+
+    /// The same, with its notes in `dir`.
+    fn open_with(kind: Kind, content: Content, dir: &std::path::Path) -> (HWND, crate::saver::Saver) {
+        use slate_core::settings::ThemeChoice;
+        unsafe {
+            let _ = windows::Win32::System::Ole::OleInitialize(None);
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), w!(""), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap();
+            let saver = crate::saver::Saver::start(dir.join("slate.db"), dir.join("backups"), crate::util::SendHwnd::new(HWND::default()));
+            let context = Context { main: parent, saver: saver.queue.clone(), theme: Theme::pick(ThemeChoice::Light), settings: Settings::default() };
+            (create(parent, &context, kind, content).unwrap(), saver)
+        }
+    }
+
+    const FORMATTED: &str = "# A title\n\nSome **bold**, *italic*, ~~struck~~ and `code`.\n\n- [ ] To do, **soon**\n- [x] Done\n\n> A quote with *stress*\n\n```\nlet a = 1;\n```";
+
+    #[test]
+    fn a_new_look_leaves_the_notes_formatting_alone() {
+        use slate_core::settings::ThemeChoice;
+        let (doc, mut saver) = open(Kind::Note { id: 1 }, Content::Note(FORMATTED));
+        assert_eq!(content(doc), FORMATTED, "as opened");
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            set_theme(doc, Theme::pick(choice));
+            assert_eq!(content(doc), FORMATTED, "after changing the theme");
+        }
+        let larger = Settings { note_text_size: 22, ..Settings::default() };
+        apply_settings(doc, &larger);
+        assert_eq!(content(doc), FORMATTED, "after changing the text size");
+        dpi_changed(doc);
+        assert_eq!(content(doc), FORMATTED, "after moving to another screen");
+        // Nor does undo bring back the moment in between.
+        unsafe {
+            SendMessageW(edit_of(doc).unwrap(), EM_UNDO, None, None);
+        }
+        assert_eq!(content(doc), FORMATTED, "after undo");
+        assert!(!is_dirty(doc), "a new look isn't an edit");
+        saver.finish();
+    }
+
+    #[test]
+    fn formatting_survives_a_new_look_a_save_and_reopening() {
+        use slate_core::settings::ThemeChoice;
+        let larger = Settings { note_text_size: 22, ..Settings::default() };
+        let changes: [(&str, &dyn Fn(HWND)); 3] = [
+            // Both, since one of them is what it already has.
+            ("theme", &|doc| {
+                set_theme(doc, Theme::pick(ThemeChoice::Dark));
+                set_theme(doc, Theme::pick(ThemeChoice::Light));
+            }),
+            ("text size", &|doc| apply_settings(doc, &larger)),
+            ("screen scale", &dpi_changed),
+        ];
+        for (what, change) in changes {
+            let dir = std::env::temp_dir().join(format!("slate-look-{}-{}", std::process::id(), what.replace(' ', "-")));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = slate_data::Store::open(&dir.join("slate.db")).unwrap();
+            let id = store.create_note(FORMATTED, None).unwrap();
+            let (doc, mut saver) = open_with(Kind::Note { id }, Content::Note(FORMATTED), &dir);
+            change(doc);
+            // An edit, so there's something to save: a letter at the end of the title.
+            let edit = edit_of(doc).unwrap();
+            set_sel(edit, 7, 7);
+            unsafe {
+                SendMessageW(edit, WM_CHAR, Some(WPARAM('s' as usize)), Some(LPARAM(1)));
+            }
+            assert!(is_dirty(doc), "{what}: typing is an edit");
+            flush_note(doc);
+            saver.catch_up(std::time::Duration::from_secs(20));
+            let expected = FORMATTED.replace("A title", "A titles");
+            let saved = store.note_body(id).unwrap().unwrap();
+            assert_eq!(saved, expected, "{what}: as saved");
+            saver.finish();
+            let (again, mut saver) = open_with(Kind::Note { id }, Content::Note(&saved), &dir);
+            assert_eq!(content(again), expected, "{what}: as reopened");
+            saver.finish();
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undo_reaches_past_a_new_look() {
+        use slate_core::settings::ThemeChoice;
+        let (doc, mut saver) = open(Kind::Note { id: 1 }, Content::Note(FORMATTED));
+        let edit = edit_of(doc).unwrap();
+        set_sel(edit, 7, 7);
+        unsafe {
+            SendMessageW(edit, WM_CHAR, Some(WPARAM('s' as usize)), Some(LPARAM(1)));
+        }
+        restyle(doc, false);
+        set_theme(doc, Theme::pick(ThemeChoice::Dark));
+        unsafe {
+            SendMessageW(edit, EM_UNDO, None, None);
+        }
+        assert_eq!(content(doc), FORMATTED);
+        saver.finish();
+    }
+
+    #[test]
+    fn typing_keeps_the_rest_of_the_note() {
+        let (doc, mut saver) = open(Kind::Note { id: 1 }, Content::Note(FORMATTED));
+        let edit = edit_of(doc).unwrap();
+        // At the end of the ticked task, whose box has a typeface of its own.
+        let text = read_text(edit);
+        let mut at = 0;
+        for line in text.split('\n') {
+            at += units(line) + 1;
+            if line.ends_with("Done") {
+                break;
+            }
+        }
+        set_sel(edit, at - 1, at - 1);
+        for c in " it".chars() {
+            unsafe {
+                SendMessageW(edit, WM_CHAR, Some(WPARAM(c as usize)), Some(LPARAM(1)));
+            }
+            restyle(doc, false);
+        }
+        assert_eq!(content(doc), FORMATTED.replace("Done", "Done it"));
+        saver.finish();
+    }
+}

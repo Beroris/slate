@@ -122,6 +122,13 @@ pub fn mono_face() -> &'static str {
     FACE.get_or_init(|| if resolves_to("Cascadia Mono") { "Cascadia Mono" } else { "Consolas" })
 }
 
+/// The typeface for a task's box. Geist has no ☐ or ☑, and left to itself RichEdit measured the
+/// ticked one in one font and drew it from another, over the text after it. This one has both.
+pub fn box_face() -> &'static str {
+    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FACE.get_or_init(|| if resolves_to("Segoe UI Symbol") { "Segoe UI Symbol" } else { ui_face() })
+}
+
 pub fn fill(dc: HDC, rect: &RECT, color: Rgb) {
     unsafe {
         let brush = CreateSolidBrush(color.colorref());

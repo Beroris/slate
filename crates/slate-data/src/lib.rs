@@ -231,12 +231,33 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Saves in one statement, so a crash leaves either the old text or the new.
-    pub fn save_note(&self, id: i64, body: &str) -> Result<()> {
-        self.conn
+    /// Has every change on this connection reach the disk before it counts as saved. Without it, a
+    /// power cut can take back the last few seconds.
+    pub fn flush_every_save(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA synchronous = FULL;")
+    }
+
+    /// Keeps other connections from writing until it's dropped, as a stuck program would.
+    #[doc(hidden)]
+    pub fn hold_for_test(&self) -> impl Drop + '_ {
+        struct Held<'a>(&'a Connection);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.execute_batch("ROLLBACK");
+            }
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        Held(&self.conn)
+    }
+
+    /// Saves in one statement, so a crash leaves either the old text or the new. Returns false if
+    /// there's no such note.
+    pub fn save_note(&self, id: i64, body: &str) -> Result<bool> {
+        let changed = self
+            .conn
             .prepare_cached("UPDATE notes SET title = ?2, body = ?3, updated_at = ?4 WHERE id = ?1 AND (body IS NOT ?3)")?
             .execute(params![id, title_from_body(body), body, now_unix()])?;
-        Ok(())
+        Ok(changed > 0 || self.conn.prepare_cached("SELECT 1 FROM notes WHERE id = ?1")?.exists([id])?)
     }
 
     /// A note's text, unless it's in the trash or gone.
@@ -536,7 +557,8 @@ mod tests {
         let s = store();
         let id = s.create_note("same", None).unwrap();
         s.conn.execute("UPDATE notes SET updated_at = 5", []).unwrap();
-        s.save_note(id, "same").unwrap();
+        assert!(s.save_note(id, "same").unwrap());
+        assert!(!s.save_note(id + 1, "no such note").unwrap());
         assert_eq!(s.note(id).unwrap().unwrap().updated_at, 5);
         s.save_note(id, "different").unwrap();
         assert_ne!(s.note(id).unwrap().unwrap().updated_at, 5);

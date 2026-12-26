@@ -24,7 +24,7 @@ try {
     $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { throw "Inno Setup 6 isn't installed: winget install JRSoftware.InnoSetup" }
-    & $iscc /Q "/DAppVersion=$version" "/DSourceExe=$root\target\release\slate.exe" installer\slate.iss
+    & $iscc /Q "/DAppVersion=$version" "/DAppNumbers=$(($version -split '-')[0])" "/DSourceExe=$root\target\release\slate.exe" installer\slate.iss
     if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
 
     Write-Host "wrote $(Join-Path $dist "Slate-$version-Setup.exe")"

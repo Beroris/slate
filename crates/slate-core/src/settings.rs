@@ -72,13 +72,19 @@ impl Settings {
     pub const MAX_RECENT: usize = 12;
 
     pub fn from_json(text: &str) -> Settings {
-        let mut settings: Settings = serde_json::from_str(text).unwrap_or_default();
+        Settings::read(text).unwrap_or_default()
+    }
+
+    /// The settings in `text`, or nothing if it's damaged. A damaged file may be the only record
+    /// of which backups belong to which tab, so whoever reads it shouldn't just carry on.
+    pub fn read(text: &str) -> Option<Settings> {
+        let mut settings: Settings = serde_json::from_str(text).ok()?;
         settings.note_text_size = settings.note_text_size.clamp(10, 40);
         settings.code_text_size = settings.code_text_size.clamp(9, 32);
         settings.tab_size = settings.tab_size.clamp(1, 16);
         settings.sidebar_width = settings.sidebar_width.clamp(Self::MIN_SIDEBAR, Self::MAX_SIDEBAR);
         settings.recent_files.truncate(Self::MAX_RECENT);
-        settings
+        Some(settings)
     }
 
     pub fn to_json(&self) -> String {
@@ -136,6 +142,14 @@ pub struct WindowPlace {
     pub maximized: bool,
 }
 
+/// When a file was last modified, since 1970, and its length. All zero for no file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub seconds: u64,
+    pub nanos: u32,
+    pub length: u64,
+}
+
 /// The tabs that were open.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -149,7 +163,8 @@ pub struct Session {
 pub enum SessionTab {
     Note { id: i64, #[serde(default)] caret: u32 },
     /// A file. `backup` names changes not yet saved to it, kept in the backups folder.
-    File { path: String, #[serde(default)] caret: u32, #[serde(default)] backup: Option<String> },
+    /// `stamp` is the file as Slate last read or wrote it, to tell if it changed since.
+    File { path: String, #[serde(default)] caret: u32, #[serde(default)] backup: Option<String>, #[serde(default)] stamp: Option<FileStamp> },
     /// A file never saved anywhere, kept in the backups folder.
     Draft { backup: String, #[serde(default)] caret: u32, #[serde(default)] title: String },
 }
@@ -169,9 +184,21 @@ mod tests {
     }
 
     #[test]
+    fn a_file_cut_short_is_told_from_an_old_one() {
+        let whole = Settings::default().to_json();
+        assert_eq!(Settings::read(&whole), Some(Settings::default()));
+        assert_eq!(Settings::read("{}"), Some(Settings::default()), "an old file without a setting is fine");
+        assert_eq!(Settings::read(""), None);
+        assert_eq!(Settings::read(&"\0".repeat(whole.len())), None, "what a power cut can leave");
+        for cut in 1..whole.len() {
+            assert_eq!(Settings::read(&whole[..cut]), None, "cut at {cut}");
+        }
+    }
+
+    #[test]
     fn sessions_round_trip() {
         let mut settings = Settings::default();
-        settings.session = Session { tabs: vec![SessionTab::Note { id: 4, caret: 10 }, SessionTab::File { path: r"C:\a.txt".into(), caret: 0, backup: None }, SessionTab::Draft { backup: "1.txt".into(), caret: 3, title: String::new() }], active: 1 };
+        settings.session = Session { tabs: vec![SessionTab::Note { id: 4, caret: 10 }, SessionTab::File { path: r"C:\a.txt".into(), caret: 0, backup: None, stamp: Some(FileStamp { seconds: 1, nanos: 2, length: 3 }) }, SessionTab::Draft { backup: "1.txt".into(), caret: 3, title: String::new() }], active: 1 };
         assert_eq!(Settings::from_json(&settings.to_json()), settings);
     }
 

@@ -7,9 +7,9 @@
 use crate::doc::{self, Content, Disk, FindOptions, Kind, SaveError};
 use crate::gfx::{self, Rgb};
 use crate::menu::{Corner, Menu};
-use crate::saver::{Saver, WM_NOTES_CHANGED};
+use crate::saver::{NOTE_BACKUP, Saver, WM_NOTES_CHANGED};
 use crate::theme::Theme;
-use crate::util::{self, SendHwnd, key_held, scale, wide};
+use crate::util::{self, SendHwnd, WM_MOUSELEAVE, key_held, scale, track_leave, wide};
 use crate::{file_icon, preview, startup, update};
 use slate_core::settings::{NoteSort, Session, SessionTab, Settings, ThemeChoice, WindowPlace};
 use slate_core::syntax::Language;
@@ -25,7 +25,6 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL};
-const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP, ShellExecuteW};
@@ -142,6 +141,12 @@ struct App {
     store: Option<Store>,
     saver: Saver,
     settings: Settings,
+    /// The settings file as last written, so nothing is written while nothing changes.
+    settings_written: std::cell::RefCell<String>,
+    /// There's a settings file that couldn't be read. It's copied before it's written over.
+    settings_unread: std::cell::Cell<bool>,
+    /// The last session is back. Until then, there's no session here to save over it.
+    restored: bool,
     theme: Theme,
     dpi: u32,
     fonts: Fonts,
@@ -169,6 +174,12 @@ struct App {
     /// The button, or tab close cross, under the pointer.
     hover_hot: (Option<usize>, Option<usize>),
     buttons: Vec<(RECT, Button)>,
+    /// The button the mouse went down on, until it comes up.
+    pressed: Option<Button>,
+    /// The pointer is over the notes list, which shows how far down it is.
+    over_list: bool,
+    /// Dragging the list's thumb: how far down the thumb it was taken hold of.
+    thumb_grab: Option<i32>,
     bar: Option<Bar>,
     bar_edit: HWND,
     replace_edit: HWND,
@@ -269,7 +280,7 @@ impl App {
     }
 
     fn context(&self) -> doc::Context {
-        doc::Context { main: self.hwnd, saver: self.saver.tx.clone(), theme: self.theme, settings: self.settings.clone() }
+        doc::Context { main: self.hwnd, saver: self.saver.queue.clone(), theme: self.theme, settings: self.settings.clone() }
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -280,9 +291,22 @@ impl App {
         self.dir.join("backups")
     }
 
+    /// Writes the settings and session, if they've changed since they were last written.
     fn save_settings(&self) {
+        let json = self.settings.to_json();
+        if *self.settings_written.borrow() == json {
+            return;
+        }
         let _ = std::fs::create_dir_all(&self.dir);
-        let _ = util::write_atomic(&self.settings_path(), self.settings.to_json().as_bytes());
+        if self.settings_unread.get() {
+            match std::fs::copy(self.settings_path(), self.dir.join("settings.damaged.json")) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return,
+                _ => self.settings_unread.set(false),
+            }
+        }
+        if util::write_atomic(&self.settings_path(), json.as_bytes()).is_ok() {
+            *self.settings_written.borrow_mut() = json;
+        }
     }
 
     fn query(&self) -> String {
@@ -372,6 +396,7 @@ fn apply_theme(state: &mut App) {
 // --- Notes list -----------------------------------------------------------------------------
 
 fn refresh_notes(state: &mut App) {
+    let started = std::time::Instant::now();
     let query = state.query();
     let Some(store) = state.store.as_ref() else { return };
     let scope = if query.trim().is_empty() { state.scope } else if state.scope == Scope::Trash { Scope::Trash } else { Scope::All };
@@ -385,6 +410,7 @@ fn refresh_notes(state: &mut App) {
     }
     state.cursor = state.cursor.filter(|i| *i < state.notes.len());
     build_rows(state);
+    util::trace_since("note list read", started);
     invalidate(state.hwnd);
 }
 
@@ -418,8 +444,13 @@ fn build_rows(state: &mut App) {
     for index in 0..state.notes.len() {
         rows.push(Row::Note(index));
     }
-    if state.notes.is_empty() && !searching {
-        rows.push(Row::Empty(if state.scope == Scope::Trash { "The trash is empty" } else { "No notes yet. Ctrl+N makes one." }));
+    if state.notes.is_empty() {
+        rows.push(Row::Empty(match state.scope {
+            _ if searching => "Try fewer words, or part of one.",
+            Scope::Trash => "The trash is empty",
+            Scope::Pinned => "Right-click a note to pin it.",
+            _ => "No notes yet. Ctrl+N makes one.",
+        }));
     }
     let mut y = 0;
     state.rows = rows
@@ -445,6 +476,36 @@ fn list_height(state: &App) -> i32 {
 fn clamp_scroll(state: &mut App) {
     let visible = state.client().bottom - state.list_top();
     state.scroll = state.scroll.clamp(0, (list_height(state) - visible + state.px(8)).max(0));
+}
+
+/// The thumb beside the notes list, when there's more of it than fits.
+fn list_thumb(state: &App) -> Option<RECT> {
+    let (top, bottom) = (state.list_top(), state.client().bottom - state.px(4));
+    let (track, all) = (bottom - top, list_height(state) + state.px(8));
+    let visible = state.client().bottom - top;
+    if state.sidebar_width() == 0 || all <= visible || track < state.px(60) {
+        return None;
+    }
+    let height = ((visible as i64 * track as i64 / all as i64) as i32).max(state.px(28));
+    let y = top + ((track - height) as i64 * state.scroll as i64 / (all - visible) as i64) as i32;
+    let right = state.sidebar_width() - state.px(2);
+    Some(RECT { left: right - state.px(4), top: y, right, bottom: y + height })
+}
+
+/// Whether a point is on the thumb, with a little room to its left. The sidebar's edge, which
+/// resizes it, is on the right.
+fn on_thumb(state: &App, x: i32, y: i32) -> bool {
+    list_thumb(state).is_some_and(|thumb| x >= thumb.left - state.px(4) && x < thumb.right - state.px(1) && y >= thumb.top && y < thumb.bottom)
+}
+
+fn drag_thumb(state: &mut App, y: i32) {
+    let (Some(grab), Some(thumb)) = (state.thumb_grab, list_thumb(state)) else { return };
+    let top = state.list_top();
+    let room = (state.client().bottom - state.px(4) - top - (thumb.bottom - thumb.top)).max(1);
+    let hidden = list_height(state) + state.px(8) - (state.client().bottom - top);
+    state.scroll = ((y - grab - top) as i64 * hidden as i64 / room as i64) as i32;
+    clamp_scroll(state);
+    invalidate(state.hwnd);
 }
 
 fn row_at(state: &App, x: i32, y: i32) -> Option<usize> {
@@ -550,7 +611,7 @@ unsafe fn paint_sidebar(state: &mut App, dc: HDC, rect: RECT) {
         let plus = RECT { left: rect.right - px(12 + 28), top: middle - px(14), right: rect.right - px(12), bottom: middle + px(14) };
         let plus_hot = state.hover_row.is_none() && hovering(state.hwnd, &plus);
         if plus_hot {
-            gfx::round_rect(dc, &plus, px(RADIUS), theme.hover);
+            gfx::round_rect(dc, &plus, px(RADIUS), if state.pressed == Some(Button::NewNote) { theme.selection } else { theme.hover });
         }
         gfx::icon(dc, &plus, gfx::Icon::Plus, px(16), if plus_hot { theme.text } else { theme.secondary });
         state.buttons.push((plus, Button::NewNote));
@@ -611,16 +672,22 @@ unsafe fn paint_sidebar(state: &mut App, dc: HDC, rect: RECT) {
                     SelectObject(dc, state.fonts.small.into());
                     let date = short_date(note.updated_at);
                     let date_width = gfx::text_width(dc, &date);
-                    let first = RECT { top: area.top + px(7), bottom: area.top + px(27), ..inner };
+                    // With nothing under the title, it sits in the middle of the row.
+                    let first = if note.preview.is_empty() { inner } else { RECT { top: area.top + px(7), bottom: area.top + px(27), ..inner } };
                     gfx::text(dc, &date, &first, theme.tertiary, DT_RIGHT);
                     let title_rect = RECT { right: inner.right - date_width - px(8), ..first };
                     SelectObject(dc, state.fonts.strong.into());
                     let title = if note.title.is_empty() { "Untitled note" } else { &note.title };
                     gfx::text(dc, title, &title_rect, if note.title.is_empty() { theme.tertiary } else { theme.text }, DT_LEFT | DT_END_ELLIPSIS);
                     SelectObject(dc, state.fonts.small.into());
-                    let preview = if note.preview.is_empty() { "No more text" } else { &note.preview };
-                    gfx::text(dc, preview, &RECT { top: area.top + px(25), bottom: area.top + px(44), ..inner }, theme.tertiary, DT_LEFT | DT_END_ELLIPSIS);
+                    gfx::text(dc, &note.preview, &RECT { top: area.top + px(25), bottom: area.top + px(44), ..inner }, theme.tertiary, DT_LEFT | DT_END_ELLIPSIS);
                 }
+            }
+        }
+        if state.over_list || state.thumb_grab.is_some() {
+            if let Some(thumb) = list_thumb(state) {
+                let ink = theme.sidebar.mix(theme.text, if state.thumb_grab.is_some() { 0.42 } else { 0.24 });
+                gfx::round_rect(dc, &thumb, thumb.right - thumb.left, ink);
             }
         }
         let _ = RestoreDC(dc, saved);
@@ -802,7 +869,7 @@ unsafe fn paint_tabs(state: &mut App, dc: HDC, strip: RECT) {
             if on {
                 gfx::round_rect(dc, &area, px(RADIUS), if hot { theme.accent_soft.mix(theme.accent, 0.12) } else { theme.accent_soft });
             } else if hot {
-                gfx::round_rect(dc, &area, px(RADIUS), theme.hover);
+                gfx::round_rect(dc, &area, px(RADIUS), if state.pressed == Some(Button::Preview) { theme.selection } else { theme.hover });
             }
             gfx::icon(dc, &area, gfx::Icon::Read, px(16), if on { theme.accent } else if hot { theme.text } else { theme.secondary });
             state.buttons.push((area, Button::Preview));
@@ -851,6 +918,7 @@ unsafe fn paint_bar(state: &mut App, dc: HDC, bar: RECT) {
             x = replace_field.right + px(8);
         }
         let hwnd = state.hwnd;
+        let pressed = state.pressed;
         let mut pushed = Vec::new();
         // Quiet buttons: no fill until hovered; switched-on toggles take the soft accent.
         let mut button = |label: &str, icon: Option<gfx::Icon>, kind: Button, on: bool, x: &mut i32| {
@@ -858,9 +926,9 @@ unsafe fn paint_bar(state: &mut App, dc: HDC, bar: RECT) {
             let area = RECT { left: *x, top: bar.top + px(7), right: *x + width, bottom: bar.bottom - px(7) };
             let hot = hovering(hwnd, &area);
             if on {
-                gfx::round_rect(dc, &area, px(RADIUS), theme.accent_soft);
+                gfx::round_rect(dc, &area, px(RADIUS), if hot { theme.accent_soft.mix(theme.accent, 0.12) } else { theme.accent_soft });
             } else if hot {
-                gfx::round_rect(dc, &area, px(RADIUS), theme.selection);
+                gfx::round_rect(dc, &area, px(RADIUS), if pressed == Some(kind) { theme.selection.mix(theme.text, 0.08) } else { theme.selection });
             }
             let ink = if on { theme.accent } else if hot { theme.text } else { theme.secondary };
             match icon {
@@ -1286,7 +1354,14 @@ fn open_note(state: &mut App, id: i64) -> Option<HWND> {
         activate(state, index);
         return state.current();
     }
-    let body = state.store.as_ref()?.note_body(id).ok()??;
+    // The saver may not have got to it yet. It's asked first: once it has nothing, the database
+    // has the newest text.
+    let waiting = state.saver.queue.waiting(id);
+    let stored = state.store.as_ref()?.note_body(id);
+    let body = match (waiting, stored) {
+        (Some(waiting), Ok(Some(_)) | Err(_)) => waiting.to_string(),
+        (_, stored) => stored.ok()??,
+    };
     let tab = doc::create(state.hwnd, &state.context(), Kind::Note { id }, Content::Note(&body))?;
     add_tab(state, tab);
     Some(tab)
@@ -1303,7 +1378,7 @@ const LARGEST_FILE: u64 = 512 * 1024 * 1024;
 
 /// Opens a file in a tab, or goes to its tab if it's open already.
 fn open_path(state: &mut App, path: &str, quiet: bool) -> Option<HWND> {
-    let path = std::fs::canonicalize(path).map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string()).unwrap_or_else(|_| path.to_string());
+    let path = std::fs::canonicalize(path).map(|p| util::plain_path(&p.to_string_lossy())).unwrap_or_else(|_| path.to_string());
     if let Some(index) = find_tab(state, |tab| doc::file_path(tab).is_some_and(|p| p.eq_ignore_ascii_case(&path))) {
         activate(state, index);
         return state.current();
@@ -1324,6 +1399,7 @@ fn open_path(state: &mut App, path: &str, quiet: bool) -> Option<HWND> {
         _ => {}
     }
     let started = std::time::Instant::now();
+    let stamp = doc::file_stamp(&path);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1341,7 +1417,7 @@ fn open_path(state: &mut App, path: &str, quiet: bool) -> Option<HWND> {
             return None;
         }
     }
-    let tab = doc::create(state.hwnd, &state.context(), Kind::File { path: Some(path.clone()) }, Content::File(decoded))?;
+    let tab = doc::create(state.hwnd, &state.context(), Kind::File { path: Some(path.clone()) }, Content::File(decoded, stamp))?;
     util::trace(&format!("opened {} in {:.1} ms", util::file_name(&path), started.elapsed().as_secs_f64() * 1000.0));
     add_tab(state, tab);
     state.settings.remember_file(&path);
@@ -1377,6 +1453,12 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
             }
         };
     }
+    // Changed by another program since it was read: that's asked about first.
+    if !save_as && doc::file_path(tab).is_some() {
+        if let Some(done) = settle_disk(state, tab) {
+            return done;
+        }
+    }
     let mut path = if save_as || doc::file_path(tab).is_none() {
         let name = doc::file_path(tab).map(|p| util::file_name(&p)).unwrap_or_else(|| "Untitled.txt".to_string());
         let folder = doc::file_path(tab).and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned()));
@@ -1407,12 +1489,39 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
                 if !crate::dialog::confirm(state.hwnd, &question, "Save as UTF-8", "Cancel", false) {
                     return false;
                 }
+                // It may have changed while the question was up.
+                if path.is_none() {
+                    if let Some(done) = settle_disk(state, tab) {
+                        return done;
+                    }
+                }
                 doc::set_encoding(tab, Encoding::Utf8);
             }
             Err(SaveError::Io(error)) => {
                 tell(state.hwnd, &format!("Couldn't save the file.\n\n{error}"));
                 return false;
             }
+        }
+    }
+}
+
+/// Looks at a tab's file before saving over it. Returns nothing if saving can go ahead, or
+/// whether the tab counts as saved if it can't.
+fn settle_disk(state: &mut App, tab: HWND) -> Option<bool> {
+    let mut looked = check_disk(state, tab);
+    // It may have changed again while the question was up. That's asked about once more and no
+    // further, so a file that's written to all the time can still be saved.
+    if looked == Looked::Kept && state.tabs.contains(&tab) {
+        looked = check_disk(state, tab);
+    }
+    match looked {
+        Looked::Kept => (!state.tabs.contains(&tab)).then_some(false),
+        // There's nothing left to save.
+        Looked::Reloaded => Some(true),
+        Looked::Cancelled => Some(false),
+        Looked::Unreadable => {
+            tell(state.hwnd, "The file wasn't saved.\n\nAnother program changed it, and it can't be read just now. Try again, or use Save as.");
+            Some(false)
         }
     }
 }
@@ -1426,11 +1535,13 @@ fn safe_file_name(title: &str) -> String {
 fn session_entry(state: &App, tab: HWND) -> Option<SessionTab> {
     let caret = doc::caret(tab);
     if let Some(id) = doc::note_id(tab) {
-        return Some(SessionTab::Note { id, caret });
+        // A new note that's still empty goes when Slate does.
+        let kept = !state.fresh.contains(&id) || !doc::content(tab).trim().is_empty();
+        return kept.then_some(SessionTab::Note { id, caret });
     }
     let backup = state.backups.get(&(tab.0 as isize)).map(|(_, name)| name.clone());
     match (doc::file_path(tab), backup) {
-        (Some(path), backup) => Some(SessionTab::File { path, caret, backup }),
+        (Some(path), backup) => Some(SessionTab::File { path, caret, backup, stamp: doc::stamp(tab) }),
         (None, Some(backup)) => Some(SessionTab::Draft { backup, caret, title: String::new() }),
         (None, None) => None,
     }
@@ -1468,7 +1579,7 @@ fn close_tab(state: &mut App, index: usize, ask: bool) -> bool {
             // The file may have changed on disk while the question was up: ask about that before
             // saving over it.
             // Reloading leaves nothing to save; cancelling that question keeps the tab open.
-            if answer == IDYES && !check_disk(state, tab) {
+            if answer == IDYES && matches!(check_disk(state, tab), Looked::Cancelled | Looked::Unreadable) {
                 return false;
             }
             // Tabs may have moved while the question was up.
@@ -1478,7 +1589,7 @@ fn close_tab(state: &mut App, index: usize, ask: bool) -> bool {
             }
         }
         if let Some(path) = doc::file_path(tab) {
-            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None });
+            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None, stamp: None });
         }
         forget_backup(state, tab);
     }
@@ -1539,21 +1650,35 @@ fn next_tab(state: &mut App, step: isize) {
 
 // --- Files on disk --------------------------------------------------------------------------
 
+/// What came of looking at a tab's file on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Looked {
+    /// The text here stays as it is, whether or not the file changed.
+    Kept,
+    /// The text here is now the file's.
+    Reloaded,
+    /// The question was cancelled (Escape, or quitting), and will be asked again.
+    Cancelled,
+    /// The file changed, and couldn't be read.
+    Unreadable,
+}
+
 /// Takes in a file that changed on disk, asking first if there are unsaved changes here.
-/// Returns false if that question was cancelled (Escape, or quitting), leaving the change to be
-/// asked about again.
-fn check_disk(state: &mut App, tab: HWND) -> bool {
+fn check_disk(state: &mut App, tab: HWND) -> Looked {
+    let mut looked = Looked::Kept;
     // Looked at now, so a check waiting for a dialog to close doesn't ask a second time.
     settle_disk_waiting(tab);
     match doc::check_disk(tab) {
         Disk::Same => {}
         Disk::Changed => {
             if !doc::is_dirty(tab) {
-                doc::reload(tab);
+                looked = if doc::reload(tab) { Looked::Reloaded } else { Looked::Unreadable };
             } else {
                 let name = doc::info(tab).map(|i| i.title).unwrap_or_default();
                 let title = format!("{name} was changed by another program.");
                 let choice = |label, result| crate::dialog::Choice { label, result };
+                // It may change again while the question is up.
+                let seen = doc::file_path(tab).and_then(|path| doc::file_stamp(&path));
                 let answer = crate::dialog::ask(
                     state.hwnd,
                     &crate::dialog::Spec {
@@ -1568,36 +1693,38 @@ fn check_disk(state: &mut App, tab: HWND) -> bool {
                 // Coming back to Slate while this was up queued the same question: it's answered.
                 settle_disk_waiting(tab);
                 match answer {
-                    IDYES if doc::reload(tab) => {}
-                    IDNO => {
-                        doc::accept_disk(tab);
-                    }
-                    // Cancelled, or the file couldn't be read back: nothing is settled.
-                    _ => {
-                        invalidate(state.hwnd);
-                        return false;
-                    }
+                    IDYES => looked = if doc::reload(tab) { Looked::Reloaded } else { Looked::Unreadable },
+                    IDNO => doc::accept_disk(tab, seen),
+                    _ => looked = Looked::Cancelled,
                 }
             }
             invalidate(state.hwnd);
         }
         Disk::Gone => {
             // Kept open with its text, marked unsaved, so saving puts it back.
-            doc::accept_disk(tab);
+            doc::accept_disk(tab, None);
             doc::mark_changed(tab);
             invalidate(state.hwnd);
         }
     }
-    true
+    looked
 }
 
 fn backup_name(state: &App, tab: HWND) -> String {
-    state.backups.get(&(tab.0 as isize)).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("{}-{}.txt", std::process::id(), tab.0 as isize))
+    if let Some((_, name)) = state.backups.get(&(tab.0 as isize)) {
+        return name.clone();
+    }
+    // Windows uses both numbers again, and an older backup may still be there.
+    let dir = state.backups_dir();
+    let names = (0u32..).map(|n| format!("{}-{}-{n}.txt", std::process::id(), tab.0 as isize));
+    names.into_iter().find(|name| !dir.join(name).exists()).unwrap_or_default()
 }
 
 /// Writes unsaved files to the backups folder, so nothing's lost if Slate or Windows stops.
-fn back_up(state: &mut App) {
+/// Returns false if any couldn't be written.
+fn back_up(state: &mut App) -> bool {
     let dir = state.backups_dir();
+    let mut safe = true;
     for &tab in &state.tabs.clone() {
         if doc::note_id(tab).is_some() {
             continue;
@@ -1607,7 +1734,7 @@ fn back_up(state: &mut App) {
             continue;
         }
         let edits = doc::edits(tab);
-        if state.backups.get(&(tab.0 as isize)).is_some_and(|(done, _)| *done == edits) {
+        if state.backups.get(&(tab.0 as isize)).is_some_and(|(done, name)| *done == edits && dir.join(name).exists()) {
             continue;
         }
         let text = doc::content(tab);
@@ -1618,18 +1745,25 @@ fn back_up(state: &mut App) {
         let _ = std::fs::create_dir_all(&dir);
         if util::write_atomic(&dir.join(&name), text.as_bytes()).is_ok() {
             state.backups.insert(tab.0 as isize, (edits, name));
+        } else {
+            safe = false;
         }
     }
+    safe
 }
 
 fn forget_backup(state: &mut App, tab: HWND) {
     if let Some((_, name)) = state.backups.remove(&(tab.0 as isize)) {
-        let _ = std::fs::remove_file(state.backups_dir().join(name));
+        util::discard_backup(&state.backups_dir().join(name));
     }
 }
 
-fn save_session(state: &mut App) {
-    back_up(state);
+/// Backs up unsaved files and notes which tabs are open. Returns false if a backup failed.
+fn save_session(state: &mut App) -> bool {
+    if !state.restored {
+        return true;
+    }
+    let safe = back_up(state);
     let tabs: Vec<SessionTab> = state.tabs.iter().filter_map(|&tab| session_entry(state, tab)).collect();
     // The active tab, counted among the tabs that are kept.
     let active = state.active.map(|a| state.tabs[..a].iter().filter(|&&t| session_entry(state, t).is_some()).count()).unwrap_or(0);
@@ -1640,28 +1774,37 @@ fn save_session(state: &mut App) {
         state.settings.window = Some(WindowPlace { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 });
     }
     state.save_settings();
+    safe
 }
 
 /// Saves every note, backs up every unsaved file and remembers the tabs, so closing never asks.
-fn shut_down(state: &mut App) {
+/// Returns false if there's text that couldn't be put anywhere, which closing would lose. It takes little longer than `limit`: Windows gives a program five seconds when signing out.
+fn save_everything(state: &mut App, limit: std::time::Duration) -> bool {
     for &tab in &state.tabs {
-        if let Some(id) = doc::note_id(tab) {
-            doc::flush_note(tab);
-            if state.fresh.contains(&id) && doc::content(tab).trim().is_empty() {
-                if let Some(store) = state.store.as_ref() {
-                    let _ = store.delete_if_empty(id);
-                }
-            }
-        }
+        doc::flush_note(tab);
     }
-    save_session(state);
-    state.saver.finish();
-    // Backups no tab points to any more are left over from earlier.
-    let kept: HashSet<String> = state.backups.values().map(|(_, n)| n.clone()).collect();
-    if let Ok(entries) = std::fs::read_dir(state.backups_dir()) {
-        for entry in entries.flatten() {
-            if !kept.contains(&entry.file_name().to_string_lossy().into_owned()) {
-                let _ = std::fs::remove_file(entry.path());
+    // Notes first: a big file's backup may be what fills the disk.
+    let settled = state.saver.settle(limit);
+    // Written even if nothing changed: the file may have gone since.
+    state.settings_written.borrow_mut().clear();
+    let backed_up = save_session(state);
+    // Closing a tab or saving its file removes its backup. Any other is somebody's text, and
+    // comes back next time.
+    settled && backed_up
+}
+
+/// The last thing before Slate ends, once it's certain that it will.
+fn finish(state: &mut App) {
+    if !state.saver.finish() {
+        // The database is stuck, and would keep Slate waiting too.
+        return;
+    }
+    for &tab in &state.tabs {
+        let Some(id) = doc::note_id(tab).filter(|id| state.fresh.contains(id)) else { continue };
+        if doc::content(tab).trim().is_empty() {
+            // A database that's busy would keep Slate waiting for each of them.
+            if state.store.as_ref().is_none_or(|store| store.delete_if_empty(id).is_err()) {
+                return;
             }
         }
     }
@@ -1674,8 +1817,8 @@ fn restore_session(state: &mut App) {
     for entry in &session.tabs {
         let tab = match entry {
             SessionTab::Note { id, caret } => open_note(state, *id).map(|t| (t, *caret)),
-            SessionTab::File { path, caret, backup } => {
-                let saved = backup.as_ref().and_then(|name| std::fs::read_to_string(dir.join(name)).ok().map(|text| (name.clone(), text)));
+            SessionTab::File { path, caret, backup, stamp } => {
+                let saved = backup.as_ref().and_then(|name| util::read_backup(&dir.join(name)).map(|text| (name.clone(), text)));
                 let tab = open_path(state, path, true).or_else(|| {
                     // The file's gone, but its unsaved text isn't.
                     saved.as_ref()?;
@@ -1685,12 +1828,15 @@ fn restore_session(state: &mut App) {
                 });
                 if let (Some(tab), Some((name, text))) = (tab, saved) {
                     doc::restore_unsaved(tab, &text);
+                    if let Some(stamp) = stamp {
+                        doc::set_stamp(tab, *stamp);
+                    }
                     state.backups.insert(tab.0 as isize, (u64::MAX, name));
                 }
                 tab.map(|t| (t, *caret))
             }
             SessionTab::Draft { backup, caret, .. } => {
-                let Ok(text) = std::fs::read_to_string(dir.join(backup)) else { continue };
+                let Some(text) = util::read_backup(&dir.join(backup)) else { continue };
                 let tab = new_file(state);
                 if let Some(tab) = tab {
                     doc::restore_unsaved(tab, &text);
@@ -1708,6 +1854,50 @@ fn restore_session(state: &mut App) {
     }
     if let Some(index) = opened.get(session.active).and_then(|(tab, _)| state.tabs.iter().position(|t| t == tab)) {
         activate(state, index);
+    }
+}
+
+/// Brings back every backup the session didn't mention. The text of a note that couldn't be saved
+/// becomes a note of its own, beside the older one. Anything else opens as a draft: an unsaved
+/// file from a crash, or all of them when the settings were damaged.
+fn rescue_backups(state: &mut App) {
+    let dir = state.backups_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".txt") || state.backups.values().any(|(_, known)| *known == name) {
+            continue;
+        }
+        let Some(text) = util::read_backup(&entry.path()) else { continue };
+        if text.is_empty() {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        if let Some(rest) = name.strip_prefix(NOTE_BACKUP) {
+            let id = rest.split('-').next().and_then(|id| id.parse::<i64>().ok());
+            let note = state.store.as_ref().and_then(|store| {
+                // The save may have worked just before Slate was stopped.
+                let saved = id.is_some_and(|id| store.note_body(id).is_ok_and(|body| body.as_deref() == Some(text.as_str())));
+                if saved {
+                    return Some(None);
+                }
+                // On the disk before the file goes, or a power cut could take both.
+                store.flush_every_save().ok()?;
+                store.create_note(&text, None).ok().map(Some)
+            });
+            if let Some(made) = note {
+                util::discard_backup(&entry.path());
+                if let Some(id) = made {
+                    open_note(state, id);
+                    refresh_notes(state);
+                }
+                continue;
+            }
+        }
+        if let Some(tab) = new_file(state) {
+            doc::restore_unsaved(tab, &text);
+            state.backups.insert(tab.0 as isize, (u64::MAX, name));
+        }
     }
 }
 
@@ -2253,7 +2443,13 @@ fn note_menu(state: &mut App, note: NoteSummary, x: i32, y: i32) {
             let _ = store.set_pinned(note.id, !note.pinned);
         }
         DUPLICATE => {
-            if let Ok(Some(copy)) = store.duplicate_note(note.id) {
+            if let Some(tab) = find_tab(state, |tab| doc::note_id(tab) == Some(note.id)).and_then(|index| state.tabs.get(index)) {
+                doc::flush_note(*tab);
+            }
+            state.saver.catch_up(std::time::Duration::from_secs(2));
+            if state.saver.queue.waiting(note.id).is_some() {
+                tell(state.hwnd, "Couldn't duplicate the note.\n\nIts latest changes haven't been saved yet.");
+            } else if let Ok(Some(copy)) = store.duplicate_note(note.id) {
                 refresh_notes(state);
                 open_note(state, copy);
             }
@@ -2623,6 +2819,10 @@ fn mouse_move(state: &mut App, x: i32, y: i32) {
         layout(state);
         return;
     }
+    if state.thumb_grab.is_some() {
+        drag_thumb(state, y);
+        return;
+    }
     if state.page.is_some() {
         page::mouse_move(state, x, y);
         track_leave(state.hwnd);
@@ -2633,21 +2833,15 @@ fn mouse_move(state: &mut App, x: i32, y: i32) {
     let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     // Buttons and tabs' close crosses light up too, so they count as what's under the pointer.
     let hot = (state.buttons.iter().position(|(r, _)| inside(r)), tab.filter(|&i| inside(&state.tab_hits[i].1)));
-    if row != state.hover_row || tab != state.hover_tab || hot != state.hover_hot {
+    let over_list = x < state.sidebar_width() && y >= state.list_top();
+    if row != state.hover_row || tab != state.hover_tab || hot != state.hover_hot || over_list != state.over_list {
+        state.over_list = over_list;
         state.hover_row = row;
         state.hover_tab = tab;
         state.hover_hot = hot;
         invalidate(state.hwnd);
     }
     track_leave(state.hwnd);
-}
-
-/// Asks for WM_MOUSELEAVE, so hover marks go when the pointer does.
-fn track_leave(hwnd: HWND) {
-    let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-    unsafe {
-        let _ = TrackMouseEvent(&mut track);
-    }
 }
 
 fn on_sidebar_edge(state: &App, x: i32) -> bool {
@@ -2661,7 +2855,25 @@ fn click(state: &mut App, x: i32, y: i32) {
         return;
     }
     if let Some((_, button)) = state.buttons.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).copied() {
-        press(state, button);
+        // The menu opens as the mouse goes down, as menus do. The rest wait for it to come up on
+        // them, so a press can still be taken back by moving off.
+        if button == Button::Menu {
+            press(state, button);
+            return;
+        }
+        state.pressed = Some(button);
+        unsafe {
+            SetCapture(state.hwnd);
+        }
+        invalidate(state.hwnd);
+        return;
+    }
+    if on_thumb(state, x, y) {
+        state.thumb_grab = list_thumb(state).map(|thumb| y - thumb.top);
+        unsafe {
+            SetCapture(state.hwnd);
+        }
+        invalidate(state.hwnd);
         return;
     }
     if on_sidebar_edge(state, x) {
@@ -2791,6 +3003,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
             WM_MOUSELEAVE => {
                 state.hover_row = None;
                 state.hover_tab = None;
+                state.hover_hot = (None, None);
+                state.over_list = false;
                 page::mouse_leave(state);
                 invalidate(hwnd);
                 LRESULT(0)
@@ -2813,11 +3027,39 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                 click(state, util::loword(lparam.0), util::hiword(lparam.0));
                 LRESULT(0)
             }
+            // The second press of a quick pair: Next, Next steps twice. Other buttons do their
+            // thing once.
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = (util::loword(lparam.0), util::hiword(lparam.0));
+                if state.page.is_none() && state.buttons.iter().any(|(r, b)| matches!(b, Button::Previous | Button::Next) && x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                    click(state, x, y);
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
+                let pressed = state.pressed.take();
+                if state.thumb_grab.take().is_some() || pressed.is_some() {
+                    let _ = ReleaseCapture();
+                    invalidate(hwnd);
+                }
                 if state.resizing {
                     state.resizing = false;
                     let _ = ReleaseCapture();
                     state.save_settings();
+                }
+                if let Some(button) = pressed {
+                    let (x, y) = (util::loword(lparam.0), util::hiword(lparam.0));
+                    if state.buttons.iter().any(|(r, b)| *b == button && x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                        press(state, button);
+                    }
+                }
+                LRESULT(0)
+            }
+            // Something else took the mouse, such as a dialog or Alt+Tab.
+            WM_CAPTURECHANGED => {
+                state.resizing = false;
+                if state.pressed.take().is_some() | state.thumb_grab.take().is_some() {
+                    invalidate(hwnd);
                 }
                 LRESULT(0)
             }
@@ -3045,14 +3287,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message_id: u32, wparam: WPARAM,
                     let _ = PostMessageW(Some(hwnd), message_id, WPARAM(0), LPARAM(0));
                     return LRESULT(0);
                 }
-                shut_down(state);
+                if !save_everything(state, std::time::Duration::from_secs(4)) {
+                    let question = "Some of your text couldn't be saved.\n\nThe disk may be full. Slate can stay open while you make room, or while you copy the text somewhere else.";
+                    if crate::dialog::confirm(hwnd, question, "Close and lose it", "Keep open", true) {
+                        finish(state);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                finish(state);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    shut_down(state);
+                    save_everything(state, std::time::Duration::from_millis(1500));
+                    finish(state);
                 }
                 LRESULT(0)
             }
@@ -3092,21 +3343,34 @@ fn initial_place(settings: &Settings) -> (i32, i32, i32, i32, bool) {
     (CW_USEDEFAULT, CW_USEDEFAULT, 1180, 780, false)
 }
 
+/// The settings, or the defaults and true if there's a file that couldn't be read.
+fn read_settings(dir: &std::path::Path) -> (Settings, bool) {
+    let path = dir.join("settings.json");
+    // Something else may have it open for a moment, such as a virus scanner or a sync program.
+    for _ in 0..10 {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let settings = std::str::from_utf8(&bytes).ok().and_then(Settings::read);
+                let damaged = settings.is_none();
+                return (settings.unwrap_or_default(), damaged);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), false),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    (Settings::default(), true)
+}
+
 /// Makes the main window, opens the notes and brings back the last session.
 pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
     let started = std::time::Instant::now();
     let dir = util::data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let settings = std::fs::read_to_string(dir.join("settings.json")).map(|t| Settings::from_json(&t)).unwrap_or_default();
+    let (settings, unread) = read_settings(&dir);
     let database = dir.join("slate.db");
     let store = Store::open(&database);
     let store_error = store.as_ref().err().map(|e| e.to_string());
     let store = store.ok();
-    if let Some(store) = store.as_ref() {
-        let _ = store.purge_trash(slate_data::TRASH_DAYS);
-    }
-    // Setup writes the light icon, so after an update this puts the chosen one back.
-    file_icon::apply(settings.dark_file_icons);
     let theme = Theme::pick(settings.theme);
     set_menu_theme(theme.dark);
     crate::dialog::set_theme(theme);
@@ -3136,7 +3400,7 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
         let search = make_field(hwnd, "Search notes   Ctrl+P", fonts.ui);
         let bar_edit = make_field(hwnd, "", fonts.ui);
         let replace_edit = make_field(hwnd, "Replace with", fonts.ui);
-        let saver = Saver::start(database, SendHwnd::new(hwnd));
+        let saver = Saver::start(database, dir.join("backups"), SendHwnd::new(hwnd));
         let state = Box::new(App {
             hwnd,
             dir,
@@ -3164,6 +3428,9 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             hover_tab: None,
             hover_hot: (None, None),
             buttons: Vec::new(),
+            pressed: None,
+            over_list: false,
+            thumb_grab: None,
             bar: None,
             bar_edit,
             replace_edit,
@@ -3178,6 +3445,9 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             preview_seen: (0, 0),
             page: None,
             settings,
+            settings_written: Default::default(),
+            settings_unread: std::cell::Cell::new(unread),
+            restored: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let state = app()?;
@@ -3191,6 +3461,8 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             tell(hwnd, &format!("Slate couldn't open its notes, so notes are unavailable for now. Files still work.\n\n{error}"));
         }
         restore_session(state);
+        rescue_backups(state);
+        state.restored = true;
         for file in files {
             open_path(state, file, false);
         }
@@ -3199,6 +3471,12 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
         }
         layout(state);
         util::trace(&format!("session restored {:.1} ms after start of create", started.elapsed().as_secs_f64() * 1000.0));
+        // Housekeeping nobody's waiting to see, once the window is up.
+        if let Some(store) = state.store.as_ref() {
+            let _ = store.purge_trash(slate_data::TRASH_DAYS);
+        }
+        // Setup writes the light icon, so after an update this puts the chosen one back.
+        file_icon::apply(state.settings.dark_file_icons);
         if !state.settings.offered_orbit_import && util::orbit_database().is_some() && state.store.is_some() {
             state.settings.offered_orbit_import = true;
             state.save_settings();
