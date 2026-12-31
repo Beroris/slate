@@ -22,7 +22,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -345,7 +345,7 @@ fn invalidate(hwnd: HWND) {
 /// Windows' own menus follow the dark theme only when asked, through uxtheme's unnamed exports.
 fn set_menu_theme(dark: bool) {
     unsafe {
-        let Ok(module) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(module) = util::load_system(w!("uxtheme.dll")) else { return };
         if let Some(set_mode) = GetProcAddress(module, PCSTR(135 as *const u8)) {
             let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
             set_mode(if dark { 2 } else { 3 });
@@ -1469,8 +1469,9 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
     } else {
         None
     };
+    let mut agreed = false;
     loop {
-        match doc::save_file(tab, path.as_deref()) {
+        match doc::save_file(tab, path.as_deref(), agreed) {
             Ok(()) => {
                 if let Some(saved) = doc::file_path(tab) {
                     state.settings.remember_file(&saved);
@@ -1496,6 +1497,19 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
                     }
                 }
                 doc::set_encoding(tab, Encoding::Utf8);
+            }
+            Err(SaveError::Unread) => {
+                let question = "Save over text Slate couldn't read?\n\nSome of this file's characters weren't read properly, and saving would lose them for good. To get them back, cancel, click the encoding at the bottom right and reopen the file with another one.";
+                if !crate::dialog::confirm(state.hwnd, question, "Save anyway", "Cancel", true) {
+                    return false;
+                }
+                // It may have changed while the question was up.
+                if path.is_none() {
+                    if let Some(done) = settle_disk(state, tab) {
+                        return done;
+                    }
+                }
+                agreed = true;
             }
             Err(SaveError::Io(error)) => {
                 tell(state.hwnd, &format!("Couldn't save the file.\n\n{error}"));
@@ -1541,7 +1555,7 @@ fn session_entry(state: &App, tab: HWND) -> Option<SessionTab> {
     }
     let backup = state.backups.get(&(tab.0 as isize)).map(|(_, name)| name.clone());
     match (doc::file_path(tab), backup) {
-        (Some(path), backup) => Some(SessionTab::File { path, caret, backup, stamp: doc::stamp(tab) }),
+        (Some(path), backup) => Some(SessionTab::File { path, caret, backup, stamp: doc::stamp(tab), unread: doc::is_unread(tab) }),
         (None, Some(backup)) => Some(SessionTab::Draft { backup, caret, title: String::new() }),
         (None, None) => None,
     }
@@ -1589,7 +1603,7 @@ fn close_tab(state: &mut App, index: usize, ask: bool) -> bool {
             }
         }
         if let Some(path) = doc::file_path(tab) {
-            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None, stamp: None });
+            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None, stamp: None, unread: false });
         }
         forget_backup(state, tab);
     }
@@ -1817,7 +1831,7 @@ fn restore_session(state: &mut App) {
     for entry in &session.tabs {
         let tab = match entry {
             SessionTab::Note { id, caret } => open_note(state, *id).map(|t| (t, *caret)),
-            SessionTab::File { path, caret, backup, stamp } => {
+            SessionTab::File { path, caret, backup, stamp, unread } => {
                 let saved = backup.as_ref().and_then(|name| util::read_backup(&dir.join(name)).map(|text| (name.clone(), text)));
                 let tab = open_path(state, path, true).or_else(|| {
                     // The file's gone, but its unsaved text isn't.
@@ -1830,6 +1844,9 @@ fn restore_session(state: &mut App) {
                     doc::restore_unsaved(tab, &text);
                     if let Some(stamp) = stamp {
                         doc::set_stamp(tab, *stamp);
+                    }
+                    if *unread {
+                        doc::set_unread(tab);
                     }
                     state.backups.insert(tab.0 as isize, (u64::MAX, name));
                 }
@@ -2547,8 +2564,9 @@ fn tab_menu(state: &mut App, index: usize, x: i32, y: i32) {
         4 => {
             if let Some(path) = path {
                 let arguments = wide(&format!("/select,\"{path}\""));
+                let explorer = wide(&util::explorer());
                 unsafe {
-                    ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(arguments.as_ptr()), None, SW_SHOWNORMAL);
+                    ShellExecuteW(None, w!("open"), PCWSTR(explorer.as_ptr()), PCWSTR(arguments.as_ptr()), None, SW_SHOWNORMAL);
                 }
             }
         }

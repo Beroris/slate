@@ -806,9 +806,12 @@ impl Host {
             if same_file(&path, &page.path) {
                 return Route::Allow;
             }
+            if !stays_near(&path, &page.path) {
+                return Route::Block;
+            }
             return match page.kind {
                 // A site's other pages, as long as they're in its folder.
-                Kind::Html if inside(&path, &page.folder) => Route::Allow,
+                Kind::Html if within(&path, &page.folder) => Route::Allow,
                 // A Markdown link to another document opens it in Slate.
                 Kind::Markdown if path.is_file() && is_text(&path) => Route::Open(path.to_string_lossy().into_owned()),
                 _ => Route::Block,
@@ -838,10 +841,13 @@ impl Host {
             let kind = if page.kind == Kind::Markdown { "text/html; charset=utf-8" } else { type_of(&path).unwrap_or("text/html; charset=utf-8") };
             return Some((kind, page.document.clone(), false));
         }
+        if !stays_near(&path, &page.path) {
+            return None;
+        }
         let kind = type_of(&path)?;
         let allowed = match page.kind {
             // A page with scripts sees its own folder and nothing else on the disk.
-            Kind::Html => inside(&path, &page.folder),
+            Kind::Html => within(&path, &page.folder),
             // Markdown reaches for pictures wherever they are, and can do nothing with them
             // but show them.
             Kind::Markdown => kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/"),
@@ -900,6 +906,63 @@ fn path_of(rest: &str) -> Option<PathBuf> {
 
 fn same_file(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// Whether a file `document` points at may be looked at. Only asking whether a file is there makes
+/// Windows sign in to the computer it's on, so a document can't name another one: only this PC's
+/// drives, and the shared folder the document itself was opened from.
+fn reachable(path: &Path, document: &Path) -> bool {
+    let path = path.to_string_lossy();
+    if let [drive, b':', b'\\', ..] = path.as_bytes() {
+        return drive.is_ascii_alphabetic();
+    }
+    share_of(&path).is_some_and(|share| share_of(&document.to_string_lossy()).is_some_and(|own| own.eq_ignore_ascii_case(share)))
+}
+
+/// The same, following any links on the way there, each looked at before it's gone through.
+fn stays_near(path: &Path, document: &Path) -> bool {
+    let mut path = path.to_path_buf();
+    // Links can go round in circles.
+    'links: for _ in 0..16 {
+        if !reachable(&path, document) {
+            return false;
+        }
+        let mut so_far = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            let folder = so_far.clone();
+            so_far.push(part);
+            if !std::fs::symlink_metadata(&so_far).is_ok_and(|meta| meta.is_symlink()) {
+                continue;
+            }
+            let Ok(target) = std::fs::read_link(&so_far) else { return false };
+            let target = target.to_string_lossy();
+            // A drive that's been given a folder, rather than a letter.
+            if target.starts_with(r"\\?\Volume{") {
+                continue;
+            }
+            let target = util::plain_path(&target);
+            path = folder.join(target).join(parts.as_path());
+            continue 'links;
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether `path` really is in `folder`, once links are followed.
+fn within(path: &Path, folder: &Path) -> bool {
+    inside(path, folder) && std::fs::canonicalize(path).is_ok_and(|path| std::fs::canonicalize(folder).is_ok_and(|folder| inside(&path, &folder)))
+}
+
+/// The computer and shared folder a network path starts with, as in `\\computer\folder`.
+fn share_of(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\")?;
+    let mut parts = rest.split('\\');
+    let (computer, folder) = (parts.next()?, parts.next()?);
+    // `\\?\` and `\\.\` name devices, and reach the network by another way.
+    let named = !folder.is_empty() && !matches!(computer, "" | "?" | ".");
+    named.then(|| &path[..2 + computer.len() + 1 + folder.len()])
 }
 
 /// Whether `path` is in `folder` or a folder under it.
@@ -974,6 +1037,68 @@ mod tests {
         assert_eq!(path_of("f/C:/a/../b.png"), None);
         assert_eq!(path_of("elsewhere/C:/a.png"), None);
         assert_eq!(path_of("f/"), None);
+    }
+
+    #[test]
+    fn a_page_cannot_reach_another_computer() {
+        let there = |address: &str, document: &str| path_of(address).is_some_and(|path| reachable(&path, Path::new(document)));
+        let local = r"C:\docs\a.md";
+        assert!(there("f/C:/docs/b.png", local));
+        assert!(there("f/D:/pictures/b.png", local));
+        for address in [
+            "u/evil/share/b.png",
+            "u/evil@80/share/b.png",
+            "f///evil/share/b.png",
+            "f/%5C%5Cevil%5Cshare%5Cb.png",
+            "f//evil/share/b.png",
+            "u/?/UNC/evil/share/b.png",
+            "u/./UNC/evil/share/b.png",
+            "f/%3F%3F/UNC/evil/share/b.png",
+            "u//evil/share/b.png",
+            "u/evil",
+            "f/C:b.png",
+            "f/b.png",
+        ] {
+            assert!(!there(address, local), "{address}");
+        }
+        // A document on a shared folder has its pictures there.
+        let shared = r"\\Server\Team\docs\a.md";
+        assert!(there("u/server/team/pictures/b.png", shared));
+        assert!(!there("u/server/private/b.png", shared));
+        assert!(!there("u/server2/team/b.png", shared));
+        assert!(!there("u/?/UNC/evil/b.png", r"\\?\UNC\server\a.md"));
+    }
+
+    #[test]
+    fn a_link_cannot_lead_away() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let folder = std::env::temp_dir().join(format!("slate-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("site")).unwrap();
+        std::fs::write(folder.join("outside.png"), "x").unwrap();
+        std::fs::write(folder.join("site").join("real.png"), "x").unwrap();
+        let site = folder.join("site");
+        let document = site.join("page.html");
+        // Making a link takes a right that not every account has.
+        if symlink_file(r"\\slate-nowhere.invalid\share\a.png", site.join("away.png")).is_err() {
+            eprintln!("skipped: this account can't make links");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        symlink_dir(r"\\slate-nowhere.invalid\share", site.join("away")).unwrap();
+        symlink_file("away.png", site.join("chain.png")).unwrap();
+        symlink_file("round.png", site.join("round.png")).unwrap();
+        symlink_file("real.png", site.join("near.png")).unwrap();
+        symlink_file(r"..\outside.png", site.join("out.png")).unwrap();
+        for name in ["away.png", r"away\a.png", "chain.png", "round.png"] {
+            assert!(!stays_near(&site.join(name), &document), "{name}");
+        }
+        for name in ["near.png", "real.png", "out.png", "missing.png"] {
+            assert!(stays_near(&site.join(name), &document), "{name}");
+        }
+        assert!(within(&site.join("near.png"), &site));
+        assert!(!within(&site.join("out.png"), &site));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -111,23 +111,23 @@ fn guess_utf16(bytes: &[u8]) -> Option<Encoding> {
 
 /// Reads a file's bytes, working out how they're encoded.
 pub fn decode(bytes: &[u8]) -> Decoded {
-    let (encoding, body) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        (Encoding::Utf8Bom, rest)
-    } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        (Encoding::Utf16Le, rest)
-    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        (Encoding::Utf16Be, rest)
+    let encoding = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        Encoding::Utf8Bom
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        Encoding::Utf16Le
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        Encoding::Utf16Be
     } else if let Some(guess) = guess_utf16(bytes) {
-        (guess, bytes)
+        guess
     } else if std::str::from_utf8(bytes).is_ok() {
-        (Encoding::Utf8, bytes)
+        Encoding::Utf8
     } else {
-        (Encoding::Windows1252, bytes)
+        Encoding::Windows1252
     };
-    decode_as(body, encoding)
+    decode_as(bytes, encoding)
 }
 
-/// Reads bytes (without a byte-order mark) as `encoding`.
+/// Reads bytes as `encoding`, leaving off its byte-order mark if there is one.
 pub fn decode_as(body: &[u8], encoding: Encoding) -> Decoded {
     let mut lossy = false;
     let raw: String = match encoding {
@@ -175,6 +175,77 @@ pub fn decode_as(body: &[u8], encoding: Encoding) -> Decoded {
     let kinds = [crlf, lf, cr].iter().filter(|n| **n > 0).count();
     let text = if crlf == 0 && cr == 0 { raw } else { raw.replace("\r\n", "\n").replace('\r', "\n") };
     Decoded { text, encoding, line_ending, mixed_endings: kinds > 1, looks_binary, lossy }
+}
+
+/// Reads a file again after it changed on disk, as `previous` if it still can be. What the file
+/// is written in may have changed too, and reading it the old way would put replacement characters
+/// in place of its text.
+pub fn decode_again(bytes: &[u8], previous: Encoding) -> Decoded {
+    let fresh = decode(bytes);
+    let marked = [&[0xEF, 0xBB, 0xBF][..], &[0xFF, 0xFE], &[0xFE, 0xFF]].iter().any(|mark| bytes.starts_with(mark));
+    let keep = !marked
+        && match previous {
+            Encoding::Utf8 => fresh.encoding == Encoding::Windows1252,
+            // Without its mark it's plain UTF-8 now.
+            Encoding::Utf8Bom => false,
+            // Plain letters look the same either way.
+            Encoding::Windows1252 => bytes.is_ascii(),
+            // It can be read as Windows-1252 whatever it is, so that says nothing.
+            Encoding::Utf16Le | Encoding::Utf16Be => fresh.encoding == Encoding::Windows1252 || (fresh.encoding == Encoding::Utf8 && fresh.looks_binary),
+        };
+    if keep {
+        let kept = decode_as(bytes, previous);
+        if !kept.lossy {
+            return kept;
+        }
+    }
+    fresh
+}
+
+/// Characters shown as others, because Windows' text control can't hold them: each with the one
+/// that stands in for it. A stand-in is never a character the text has, so it can be turned back.
+/// Typed or pasted into that text, it means what it stands for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StandIns(Vec<(char, char)>);
+
+impl StandIns {
+    /// What `text` needs, which is nothing for nearly every file.
+    pub fn for_text(text: &str) -> StandIns {
+        let mut pairs: Vec<(char, char)> = Vec::new();
+        for c in text.chars().filter(|c| changed_by_the_control(*c)) {
+            if pairs.iter().any(|(real, _)| *real == c) {
+                continue;
+            }
+            // Unicode's own picture of a control character, or else one kept free for private use.
+            let picture = char::from_u32(0x2400 + c as u32).filter(|_| c < ' ');
+            let free = |shown: &char| !text.contains(*shown) && pairs.iter().all(|(_, used)| used != shown);
+            let shown = picture.into_iter().chain('\u{E000}'..='\u{F8FF}').chain('\u{F0000}'..='\u{FFFFD}').find(free);
+            pairs.extend(shown.map(|shown| (c, shown)));
+        }
+        StandIns(pairs)
+    }
+
+    /// `text` as the control can hold it.
+    pub fn put_in(&self, text: String) -> String {
+        self.swap(text, |(real, shown)| (real, shown))
+    }
+
+    /// The control's text as it really is.
+    pub fn take_out(&self, text: String) -> String {
+        self.swap(text, |(real, shown)| (shown, real))
+    }
+
+    fn swap(&self, text: String, way: impl Fn((char, char)) -> (char, char)) -> String {
+        if self.0.is_empty() {
+            return text;
+        }
+        text.chars().map(|c| self.0.iter().map(|pair| way(*pair)).find(|(from, _)| *from == c).map_or(c, |(_, to)| to)).collect()
+    }
+}
+
+/// The characters RichEdit drops, stops at or puts another in place of. Found by giving it each one.
+fn changed_by_the_control(c: char) -> bool {
+    matches!(c, '\0' | '\u{7}' | '\u{2028}' | '\u{2029}' | '\u{FDD0}'..='\u{FDEF}' | '\u{FFF9}'..='\u{FFFF}')
 }
 
 fn count_endings(text: &str) -> (usize, usize, usize) {
@@ -262,6 +333,8 @@ mod tests {
         bom.extend_from_slice(b"x\r\ny");
         assert_eq!(decode(&bom).encoding, Encoding::Utf8Bom);
         round_trip(&bom);
+        // Only the first is the mark. Another is text.
+        round_trip(b"\xEF\xBB\xBF\xEF\xBB\xBFx");
         let mut le = vec![0xFF, 0xFE];
         for unit in "h\u{e9}\r\n".encode_utf16() {
             le.extend_from_slice(&unit.to_le_bytes());
@@ -305,6 +378,38 @@ mod tests {
         assert!(decoded.mixed_endings);
         assert_eq!(decoded.line_ending, LineEnding::Crlf);
         assert_eq!(decoded.text, "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn a_file_read_again_keeps_its_encoding_only_while_that_fits() {
+        let again = |bytes: &[u8], previous| {
+            let decoded = decode_again(bytes, previous);
+            assert!(!decoded.lossy, "{decoded:?}");
+            (decoded.text, decoded.encoding)
+        };
+        assert_eq!(again(b"caf\xe9", Encoding::Utf8), ("caf\u{e9}".into(), Encoding::Windows1252));
+        assert_eq!(again("caf\u{e9}".as_bytes(), Encoding::Windows1252), ("caf\u{e9}".into(), Encoding::Utf8));
+        assert_eq!(again(b"plain", Encoding::Windows1252), ("plain".into(), Encoding::Windows1252));
+        assert_eq!(again(b"plain", Encoding::Utf8Bom), ("plain".into(), Encoding::Utf8));
+        assert_eq!(again(b"plain!", Encoding::Utf16Le), ("plain!".into(), Encoding::Utf8));
+        assert_eq!(again(b"\xEF\xBB\xBFx", Encoding::Utf8), ("x".into(), Encoding::Utf8Bom));
+        // Too few NULs to be guessed, but it was UTF-16 before.
+        let chinese: Vec<u8> = "\u{4E00}\u{4E8C}\u{4E09}\u{56DB}\u{4E94}\n".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(again(&chinese, Encoding::Utf16Le).1, Encoding::Utf16Le);
+        assert_eq!(again(&chinese[..10], Encoding::Utf16Le).1, Encoding::Utf16Le, "without the line break's NUL");
+    }
+
+    #[test]
+    fn characters_the_control_changes_get_a_stand_in_the_text_does_not_have() {
+        assert_eq!(StandIns::for_text("plain \u{2400} \u{E000}"), StandIns::default());
+        for text in ["a\0b", "a\0b\u{2400}", "\0\u{7}\u{2028}\u{FFFD}\0", "\0\u{2400}\u{E000}\u{FFFD}\u{E001}"] {
+            let stand_ins = StandIns::for_text(text);
+            let shown = stand_ins.put_in(text.to_string());
+            assert!(!shown.contains(changed_by_the_control), "{shown:?}");
+            assert_eq!(shown.chars().count(), text.chars().count());
+            assert_eq!(stand_ins.take_out(shown), text);
+        }
+        assert_eq!(StandIns::for_text("a\0b\u{7}").put_in("a\0b\u{7}".into()), "a\u{2400}b\u{2407}");
     }
 
     #[test]

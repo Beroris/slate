@@ -1939,7 +1939,7 @@ impl Vim {
         let linewise = self.mode == Mode::VisualLine;
         self.mode = Mode::Normal;
         let t = &mut buffer.text;
-        let (from, to) = if linewise { (from, if to == t.len() && t.last() != Some(&'\n') { to } else { to.saturating_sub(1) }) } else { (from, to) };
+        let (from, to) = if linewise { (from, if to == t.len() && t.last() != Some(&'\n') { to } else { to.saturating_sub(1).max(from) }) } else { (from, to) };
         let replaced: String = t[from..to].iter().collect();
         let mut text = value.text.clone();
         if linewise && text.ends_with('\n') {
@@ -1972,7 +1972,7 @@ impl Vim {
             Key::Ctrl('u') => text.clear(),
             Key::Ctrl('w') => {
                 let trimmed = text.trim_end().len();
-                let cut = text[..trimmed].rfind(|c: char| !is_word_char(c)).map_or(0, |i| i + 1);
+                let cut = text[..trimmed].char_indices().rfind(|(_, c)| !is_word_char(*c)).map_or(0, |(i, c)| i + c.len_utf8());
                 text.truncate(cut);
             }
             Key::Char(c) => text.push(c),
@@ -2344,6 +2344,8 @@ mod tests {
         check("|ab", "xp", "b|a");
         check("|one", "\"ayy\"byyj\"ap", "one\n|one");
         check("|x", "p", "xcli|p");
+        // Over the empty line at the end, which has nothing to replace.
+        check("a\n|", "Vp", "a\n|clip");
         check("|x", "\"+P", "cli|px");
         check("|one two", "yiwwviwp", "one on|e");
         check("|a b", "\"Ayw\"Ayw\"ap", "aa a|  b");
@@ -2359,6 +2361,8 @@ mod tests {
         check("a\n|b", "Onew<Esc>", "a\nne|w\nb");
         check("|ab", "ix<BS>y<Esc>", "|yab");
         check("one two|", "a<C-w><Esc>", "one| ");
+        // In a prompt too, whatever the characters before it: a full-width space is three bytes.
+        check("|a\u{3000}b c", "/a\u{3000}zz<C-w>b<CR>", "|a\u{3000}b c");
     }
 
     #[test]

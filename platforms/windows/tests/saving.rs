@@ -115,7 +115,7 @@ fn dark_icons() -> bool {
 }
 
 fn tab(path: &Path) -> SessionTab {
-    SessionTab::File { path: path.to_string_lossy().into_owned(), caret: 0, backup: None, stamp: None }
+    SessionTab::File { path: path.to_string_lossy().into_owned(), caret: 0, backup: None, stamp: None, unread: false }
 }
 
 fn note(id: i64) -> SessionTab {
@@ -326,6 +326,113 @@ impl Drop for Slate {
 
 fn read(path: &Path) -> String {
     String::from_utf8(std::fs::read(path).unwrap()).unwrap()
+}
+
+// --- What a file is made of -----------------------------------------------------------------
+
+/// Windows' text control stops at a NUL, so what follows one has to be kept another way.
+#[test]
+fn text_after_a_nul_is_kept() {
+    let place = Place::new("nul");
+    let file = place.file("a.log", b"one\0two\r\nthree\0\0four\r\n");
+    place.session(vec![tab(&file)]);
+    let slate = place.start();
+    assert_eq!(slate.text(), "one\u{2400}two\nthree\u{2400}\u{2400}four\n");
+    slate.type_in(slate.editor(), "new ");
+    slate.back_up();
+    slate.crash();
+
+    let slate = place.start();
+    assert_eq!(slate.text(), "new one\u{2400}two\nthree\u{2400}\u{2400}four\n");
+    slate.save();
+    slate.settled();
+    assert_eq!(read(&file), "new one\0two\r\nthree\0\0four\r\n");
+    slate.quit();
+}
+
+/// The control puts a space, or something else, in place of these.
+#[test]
+fn characters_the_control_would_change_are_kept() {
+    const ODD: &str = "bell \u{7} line \u{2028} paragraph \u{2029} replaced \u{FFFD} object \u{FFFC} none \u{FDD0}\u{FFFF} end\r\n";
+    let place = Place::new("odd");
+    let file = place.file("a.txt", ODD.as_bytes());
+    place.session(vec![tab(&file)]);
+    let slate = place.start();
+    slate.type_in(slate.editor(), "x");
+    slate.save();
+    slate.settled();
+    assert_eq!(read(&file), format!("x{ODD}"));
+    slate.quit();
+}
+
+/// RTF is the control's own format, but a file of it is text like any other here.
+#[test]
+fn an_rtf_file_opens_as_its_text() {
+    let place = Place::new("rtf");
+    for (name, text) in [("a.rtf", "{\\rtf1\\ansi Some \\b bold\\b0  text\\par}\n"), ("b.rtf", "{\\urtf1 Some text}\n")] {
+        let file = place.file(name, text.as_bytes());
+        place.session(vec![tab(&file)]);
+        let slate = place.start();
+        assert_eq!(slate.text(), text);
+        slate.type_in(slate.editor(), "x");
+        slate.save();
+        slate.settled();
+        assert_eq!(read(&file), format!("x{text}"));
+        slate.quit();
+    }
+}
+
+#[test]
+fn saving_over_characters_that_were_not_read_asks_first() {
+    // Half of a pair that means nothing alone, between an A and a B, as UTF-16.
+    const BROKEN: &[u8] = &[0xFF, 0xFE, 0x41, 0, 0, 0xD8, 0x42, 0];
+    const QUESTION: &str = "Save over text Slate couldn't read?";
+    let place = Place::new("unread");
+    let file = place.file("a.txt", BROKEN);
+    place.session(vec![tab(&file)]);
+    let slate = place.start();
+    slate.type_in(slate.editor(), "x");
+    // Slate still knows after a restart.
+    slate.quit();
+    let slate = place.start();
+    slate.save();
+    slate.answer(QUESTION, Some("Cancel"));
+    slate.settled();
+    assert_eq!(std::fs::read(&file).unwrap(), BROKEN);
+    slate.save();
+    slate.answer(QUESTION, None);
+    slate.settled();
+    assert_eq!(std::fs::read(&file).unwrap(), BROKEN);
+    slate.save();
+    slate.answer(QUESTION, Some("Save anyway"));
+    slate.settled();
+    let saved: Vec<u8> = "\u{FEFF}xA\u{FFFD}B".encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect();
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    // It's all there to be read now, so there's nothing more to ask.
+    slate.type_in(slate.editor(), "y");
+    slate.save();
+    slate.settled();
+    slate.quit();
+}
+
+/// A file reloaded after another program rewrote it in another encoding.
+#[test]
+fn a_file_that_changes_encoding_is_read_again_as_what_it_is() {
+    let place = Place::new("encoding");
+    let file = place.file("a.txt", b"plain");
+    place.session(vec![tab(&file)]);
+    let slate = place.start();
+    std::fs::write(&file, b"caf\xe9 now").unwrap();
+    // Saving looks at the file first.
+    slate.save();
+    wait_for("the reload", || slate.question().is_some() || slate.text() != "plain");
+    slate.settled();
+    assert_eq!(slate.text(), "caf\u{e9} now");
+    slate.type_in(slate.editor(), "x");
+    slate.save();
+    slate.settled();
+    assert_eq!(std::fs::read(&file).unwrap(), b"xcaf\xe9 now");
+    slate.quit();
 }
 
 // --- Closing with unsaved work --------------------------------------------------------------

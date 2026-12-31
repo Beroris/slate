@@ -653,7 +653,8 @@ pub fn link_at_position(line: &str, index: usize) -> Option<String> {
         }
     }
     // A bare address.
-    let start = line[..index].rfind(|c: char| c.is_whitespace() || c == '<' || c == '(').map_or(0, |at| at + 1);
+    let before = line[..index].char_indices().rfind(|(_, c)| c.is_whitespace() || matches!(c, '<' | '('));
+    let start = before.map_or(0, |(at, c)| at + c.len_utf8());
     let end = bare_url(line, start, line.len())?;
     (index <= end).then(|| line[start..end].to_string())
 }
@@ -740,6 +741,12 @@ mod tests {
         assert_eq!(link_at_position("see [docs](https://a.b) ok", 6).as_deref(), Some("https://a.b"));
         assert_eq!(link_at_position("go https://x.io/y now", 8).as_deref(), Some("https://x.io/y"));
         assert_eq!(link_at_position("nothing here", 3), None);
+        // Spaces that take more than one byte: a no-break space and a full-width one.
+        for space in ['\u{A0}', '\u{3000}'] {
+            let line = format!("see{space}https://a.b now");
+            assert_eq!(link_at_position(&line, line.len() - 6).as_deref(), Some("https://a.b"));
+            assert_eq!(link_at_position(&format!("a{space}b"), 1 + space.len_utf8()), None);
+        }
     }
 
     #[test]

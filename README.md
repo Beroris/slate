@@ -5,8 +5,9 @@
 A fast, lightweight notes app and text editor. Part of the Bero Lightweight Suite.
 
 Notes that format themselves as you type and save themselves while you're typing. Plain-text and
-code files open in the same window, in colour, and are written back exactly as they came:
-same encoding, same line endings. It starts in under a tenth of a second and idles at about 20 MB.
+code files open in the same window, in colour, and are saved in the encoding and with the line
+endings they came with. It starts in under a tenth of a second on a fast PC with nothing open (a
+long note takes longer) and idles at about 20 MB.
 
 ## What it does
 
@@ -21,14 +22,16 @@ same encoding, same line endings. It starts in under a tenth of a second and idl
 **Files**
 - Text, Markdown, JSON, XML, YAML, INI, TOML, CSV, logs and source code in over 20 languages.
 - Line numbers, word wrap, find and replace, go to line, and moving or duplicating lines.
-- Reads UTF-8, UTF-16 and Windows-1252. Keeps CRLF or LF as the file had it, and lets you
-  change either from the status bar.
+- Reads UTF-8, UTF-16 and Windows-1252. Keeps CRLF or LF as the file had it (the most common one,
+  if it mixes them), and lets you change either from the status bar.
 - Opens as a plain editor: the notes sidebar steps aside while a file is in front (Ctrl+\ brings
   it back, and Slate remembers which you prefer).
 - Notices when another program changes a file.
 - Shows a Markdown or HTML file as it looks rendered (Ctrl+Shift+V, or the book button beside
   the menu), in place of the text or beside it. It keeps up as you type, and the two scroll
-  together (Settings or the View menu turns that off).
+  together (Settings or the View menu turns that off). Markdown can show pictures from the web and
+  runs no scripts. HTML is shown as a browser would show it, scripts included.
+- Asks before saving over a file it couldn't read all of.
 - Comfortable with big files: a 20 MB log opens in about a second.
 
 **Everywhere**
