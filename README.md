@@ -29,8 +29,9 @@ long note takes longer) and idles at about 20 MB.
 - Notices when another program changes a file.
 - Shows a Markdown or HTML file as it looks rendered (Ctrl+Shift+V, or the book button beside
   the menu), in place of the text or beside it. It keeps up as you type, and the two scroll
-  together (Settings or the View menu turns that off). Markdown can show pictures from the web and
-  runs no scripts. HTML is shown as a browser would show it, scripts included.
+  together (Settings or the View menu turns that off). A preview runs no scripts. A web page can't
+  use the internet either, unless you allow both for that file. Markdown can show pictures from
+  the web.
 - Asks before saving over a file it couldn't read all of.
 - Comfortable with big files: a 20 MB log opens in about a second.
 

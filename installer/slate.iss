@@ -108,6 +108,7 @@ Filename: "ms-settings:defaultapps?registeredAppUser={#AppName}"; Description: "
 Type: dirifempty; Name: "{app}"
 ; The preview's browser cache: nothing of the user's is in it.
 Type: filesandordirs; Name: "{localappdata}\{#AppName}\preview"
+Type: filesandordirs; Name: "{localappdata}\{#AppName}\preview-offline"
 Type: dirifempty; Name: "{localappdata}\{#AppName}"
 
 [Code]

@@ -148,7 +148,18 @@ with the last one, so Slate without a preview is as light as before. The page co
 address that Slate answers itself, and is brought up to date once typing pauses. A Markdown page
 can't run anything: a content security policy allows only its text, styles, pictures and Slate's
 own font. It can show pictures from the web, and files from this PC or the shared folder it was
-opened from, but never makes Windows contact another computer for one. An HTML file is shown as a browser would show it, scripts included. The text and its
+opened from, but never makes Windows contact another computer for one.
+
+A web page (HTML or SVG) starts with no scripts, no internet, no frames and no forms: a policy sent
+with everything it loads says so, and its browser is told that no address leads anywhere. It gets
+styles, pictures and fonts from its own folder. If it looks like it wants more, a strip above it
+offers "Allow for this file", which is also in the View menu and lasts until the tab closes. An
+allowed page still can't fetch files to read, and pages it frames from its folder are kept apart
+from it. Its pictures, styles and scripts from there do load, so a script that knows a picture's
+name could read that. It stops when it's off the screen, and a link to another page opens that one
+in a tab of its own, which isn't allowed anything yet. Markdown, web pages and allowed web pages
+each get a browser of their own, a web page's is a private one that keeps nothing, and no preview
+can download a file or ask for the camera. The text and its
 preview scroll together (a setting): Markdown by the line each block came from, HTML by how far
 through the page it is. The browser runs without its graphics process and with its network
 service folded in, which about halves its memory, to roughly 80 MB while a preview is open.

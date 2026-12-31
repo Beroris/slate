@@ -11,10 +11,12 @@ use slate_core::preview::{self as page, Look};
 use slate_core::syntax::Language;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    DownloadStartingEventHandler, PermissionRequestedEventHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
@@ -30,6 +32,26 @@ pub const WM_PREVIEW: u32 = WM_APP + 90;
 /// The made-up site the page is served from. Nothing is listening there: every request for it is
 /// answered here, from the text in the editor and the files beside it.
 const SITE: &str = "https://slate.preview/";
+
+/// Added for web pages that aren't allowed the internet: no address leads anywhere. A policy on
+/// the page alone would still let it say hello to a server with a `preconnect`.
+const NOWHERE: &str = "--host-resolver-rules=\"MAP * ~NOTFOUND\"";
+
+/// Goes with the files beside a web page that's allowed scripts. In a frame they show, but the
+/// page can't read them.
+const BESIDE_POLICY: &str = "sandbox allow-scripts allow-forms allow-modals allow-popups";
+
+/// What the page may do. Each has a browser of its own, so nothing one page keeps or starts is
+/// there for the next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ground {
+    /// Pictures from the internet, and nothing that runs.
+    Markdown,
+    /// A web page with no scripts and no internet.
+    Closed,
+    /// A web page the user allowed both.
+    Open { tab: isize, path: PathBuf },
+}
 const FONT: &str = "__slate/Geist.ttf";
 
 /// How the browser behind the page is told to run. It's there to show a page of text, which
@@ -142,7 +164,7 @@ unsafe extern "system" {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Markdown,
-    /// HTML and SVG: shown as they are, scripts and all.
+    /// HTML and SVG: shown as they are, with their scripts and the internet only if allowed.
     Html,
 }
 
@@ -162,6 +184,8 @@ pub struct Source {
     pub path: String,
     pub kind: Kind,
     pub text: String,
+    /// The user lets this web page run its scripts and use the internet.
+    pub allowed: bool,
     pub look: Look,
     pub background: Rgb,
 }
@@ -210,6 +234,10 @@ struct Page {
 struct Host {
     main: HWND,
     stage: Stage,
+    ground: Ground,
+    /// Where the page is served from: [`SITE`], or for a page with scripts an address never used
+    /// before, so it finds nothing another page left.
+    site: String,
     /// Counts starts, so a start that was given up on is recognised when it finishes.
     start: u32,
     environment: Option<ICoreWebView2Environment>,
@@ -233,6 +261,8 @@ thread_local! {
         RefCell::new(Host {
             main: HWND(std::ptr::null_mut()),
             stage: Stage::Idle,
+            ground: Ground::Markdown,
+            site: String::new(),
             start: 0,
             environment: None,
             controller: None,
@@ -285,7 +315,22 @@ pub fn show(main: HWND, rect: RECT, source: Source) -> bool {
         }
         Kind::Html => (source.text.into_bytes(), None),
     };
+    let ground = match source.kind {
+        Kind::Markdown => Ground::Markdown,
+        Kind::Html if source.allowed => Ground::Open { tab: source.tab, path: path.clone() },
+        Kind::Html => Ground::Closed,
+    };
+    if host(|host| host.stage != Stage::Idle && host.ground != ground) {
+        close();
+    }
     let (stage, same) = host(|host| {
+        if host.stage == Stage::Idle {
+            host.site = match ground {
+                Ground::Open { .. } => format!("https://{:016x}.slate.preview/", RandomState::new().build_hasher().finish()),
+                _ => SITE.to_string(),
+            };
+            host.ground = ground;
+        }
         let same = host.page.as_ref().is_some_and(|old| old.tab == source.tab && old.kind == source.kind && old.path == path && old.look == source.look);
         let version = host.page.as_ref().map_or(1, |old| old.version + 1);
         host.page = Some(Page { tab: source.tab, kind: source.kind, look: source.look, background: source.background, path, folder, document, body, version });
@@ -355,8 +400,13 @@ pub fn place(rect: RECT) {
     arrange();
 }
 
-/// Takes the view off the screen, keeping it ready.
+/// Takes the view off the screen, keeping it ready. A page allowed its scripts stops instead: they
+/// don't run where nobody sees them.
 pub fn hide() {
+    if host(|host| matches!(host.ground, Ground::Open { .. })) {
+        close();
+        return;
+    }
     host(|host| {
         host.shown = false;
         host.wants_focus = false;
@@ -424,24 +474,26 @@ fn arrange() {
 }
 
 /// Where the browser keeps its cache and settings: out of the roaming profile, and beside a
-/// portable copy's own settings.
-fn data_folder() -> PathBuf {
+/// portable copy's own settings. Browsers told to run differently can't share one.
+fn data_folder(ground: &Ground) -> PathBuf {
+    let name = if *ground == Ground::Closed { "preview-offline" } else { "preview" };
     if std::env::var_os("SLATE_DATA_DIR").is_some() || util::is_portable() {
-        return util::data_dir().join("preview");
+        return util::data_dir().join(name);
     }
     match std::env::var_os("LOCALAPPDATA") {
-        Some(local) => PathBuf::from(local).join("Slate").join("preview"),
-        None => util::data_dir().join("preview"),
+        Some(local) => PathBuf::from(local).join("Slate").join(name),
+        None => util::data_dir().join(name),
     }
 }
 
 fn start(main: HWND) {
-    let start = host(|host| {
+    let (start, ground) = host(|host| {
         host.stage = Stage::Starting;
         host.start += 1;
-        host.start
+        (host.start, host.ground.clone())
     });
-    let folder = data_folder();
+    let folder = data_folder(&ground);
+    let arguments = if ground == Ground::Closed { format!("{BROWSER_ARGUMENTS} {NOWHERE}") } else { BROWSER_ARGUMENTS.to_string() };
     let _ = std::fs::create_dir_all(&folder);
     let folder = wide(&folder.to_string_lossy());
     let main_handle = main.0 as isize;
@@ -475,14 +527,24 @@ fn start(main: HWND) {
             }
             Ok(())
         }));
-        if unsafe { environment.CreateCoreWebView2Controller(HWND(main_handle as *mut _), &made) }.is_err() {
+        let main = HWND(main_handle as *mut _);
+        // A web page leaves nothing behind: no cookies, no storage, no history. Without that, there's
+        // no preview.
+        let private = || unsafe {
+            let environment = environment.cast::<ICoreWebView2Environment10>()?;
+            let options = environment.CreateCoreWebView2ControllerOptions()?;
+            options.SetIsInPrivateModeEnabled(true)?;
+            environment.CreateCoreWebView2ControllerWithOptions(main, &options, &made)
+        };
+        let asked = if ground == Ground::Markdown { unsafe { environment.CreateCoreWebView2Controller(main, &made) } } else { private() };
+        if asked.is_err() {
             failed();
         }
         Ok(())
     }));
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
-        options.set_additional_browser_arguments(BROWSER_ARGUMENTS.to_string());
+        options.set_additional_browser_arguments(arguments);
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let result = unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), PCWSTR(folder.as_ptr()), options.as_raw(), made.as_raw()) };
@@ -508,22 +570,23 @@ fn ready(controller: &ICoreWebView2Controller, start: u32) -> windows::core::Res
         let settings = webview.Settings()?;
         let _ = settings.SetIsStatusBarEnabled(false);
         let mut token = 0i64;
-        webview.AddWebResourceRequestedFilter(PCWSTR(wide(&format!("{SITE}*")).as_ptr()), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        webview.AddWebResourceRequestedFilter(PCWSTR(wide(&format!("{}*", host(|host| host.site.clone()))).as_ptr()), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         webview.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(|_, arguments| {
                 let Some(arguments) = arguments else { return Ok(()) };
                 let mut address = PWSTR::null();
                 arguments.Request()?.Uri(&mut address)?;
                 let address = take_pwstr(address);
-                let (environment, answer, markdown) = host(|host| (host.environment.clone(), host.answer(&address), host.page.as_ref().is_some_and(|page| page.kind == Kind::Markdown)));
+                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                arguments.ResourceContext(&mut context)?;
+                let (environment, answer) = host(|host| (host.environment.clone(), host.answer(&address, context)));
                 let Some(environment) = environment else { return Ok(()) };
                 let response = match answer {
-                    Some((kind, content, keep)) => {
+                    Some(Answer { kind, content, keep, policy }) => {
                         let mut headers = format!("Content-Type: {kind}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff", if keep { "max-age=31536000, immutable" } else { "no-store" });
-                        // A Markdown page is only ever something to read: nothing in it gets to run.
-                        if markdown && kind.starts_with("text/html") {
+                        if let Some(policy) = policy {
                             headers.push_str("\r\nContent-Security-Policy: ");
-                            headers.push_str(page::MARKDOWN_POLICY);
+                            headers.push_str(policy);
                         }
                         environment.CreateWebResourceResponse(SHCreateMemStream(Some(&content)).as_ref(), 200, w!("OK"), PCWSTR(wide(&headers).as_ptr()))?
                     }
@@ -578,7 +641,8 @@ fn ready(controller: &ICoreWebView2Controller, start: u32) -> windows::core::Res
         webview.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(|webview, _| {
                 // The text changed while the page was loading: bring it up to date.
-                if host(|host| host.page.as_ref().is_some_and(|page| page.version != host.served)) {
+                let behind = host(|host| host.page.as_ref().is_some_and(|page| page.version != host.served));
+                if behind && webview.as_ref().is_some_and(shows_document) {
                     refresh();
                 }
                 // A page that has just loaded goes to where the text is. A jump within the page
@@ -632,7 +696,7 @@ fn ready(controller: &ICoreWebView2Controller, start: u32) -> windows::core::Res
                         }
                     }
                     // A link to a file beside the document has no address worth copying.
-                    if link.starts_with(SITE) {
+                    if host(|host| link.starts_with(&host.site)) {
                         link.clear();
                     }
                     let rect = host(|host| host.rect);
@@ -642,6 +706,24 @@ fn ready(controller: &ICoreWebView2Controller, start: u32) -> windows::core::Res
                 &mut token,
             );
         }
+        // A page to look at has no business saving files, or asking for the camera or the clipboard.
+        if let Ok(newer) = webview.cast::<ICoreWebView2_4>() {
+            let _ = newer.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(|_, arguments| {
+                    let Some(arguments) = arguments else { return Ok(()) };
+                    arguments.SetHandled(true)?;
+                    arguments.SetCancel(true)
+                })),
+                &mut token,
+            );
+        }
+        webview.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(|_, arguments| {
+                let Some(arguments) = arguments else { return Ok(()) };
+                arguments.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)
+            })),
+            &mut token,
+        )?;
         controller.add_AcceleratorKeyPressed(
             &AcceleratorKeyPressedEventHandler::create(Box::new(|_, arguments| {
                 let Some(arguments) = arguments else { return Ok(()) };
@@ -733,15 +815,15 @@ fn is_slates(vk: u16, ctrl: bool, shift: bool, alt: bool, system: bool) -> bool 
 /// Loads the waiting page from the start.
 fn load() {
     let (controller, webview, page) = host(|host| {
-        let page = host.page.as_ref().map(|page| (page.kind, page.look.dark, page.background, address_of(&page.path)));
+        let page = host.page.as_ref().map(|page| (page.kind, page.look.dark, page.background, address_of(&host.site, &page.path)));
         host.loaded = false;
         (host.controller.clone(), host.webview.clone(), page)
     });
     let (Some(controller), Some(webview), Some((kind, dark, background, address))) = (controller, webview, page) else { return };
     unsafe {
         if let Ok(settings) = webview.Settings() {
-            // Scripts are on for Slate's own, which scrolls the page with the text. What a
-            // Markdown page may run is nothing, and its content security policy sees to that.
+            // Scripts are on for Slate's own, which scrolls the page with the text. A page that
+            // may run none of its own is held to that by its content security policy.
             let _ = settings.SetIsScriptEnabled(true);
             let _ = settings.SetAreDevToolsEnabled(kind == Kind::Html);
         }
@@ -773,12 +855,24 @@ fn refresh() {
                     host(|host| host.served = version);
                 }
             }
-            None => {
+            None if shows_document(&webview) => {
                 host(|host| host.loaded = false);
                 let _ = webview.Reload();
             }
+            // A link led to another page. The text that changed is this one's.
+            None => load(),
         }
     }
+}
+
+/// Whether the page is the document itself, rather than one it led to.
+fn shows_document(webview: &ICoreWebView2) -> bool {
+    let mut address = PWSTR::null();
+    if unsafe { webview.Source(&mut address) }.is_err() {
+        return true;
+    }
+    let address = take_pwstr(address);
+    host(|host| host.page.as_ref().is_none_or(|page| address.split('#').next() == Some(address_of(&host.site, &page.path).as_str())))
 }
 
 enum Route {
@@ -801,7 +895,7 @@ impl Host {
     /// Where a link may go.
     fn route(&self, address: &str) -> Route {
         let Some(page) = self.page.as_ref() else { return Route::Block };
-        if let Some(rest) = address.strip_prefix(SITE) {
+        if let Some(rest) = address.strip_prefix(self.site.as_str()) {
             let Some(path) = path_of(rest) else { return Route::Block };
             if same_file(&path, &page.path) {
                 return Route::Allow;
@@ -810,8 +904,11 @@ impl Host {
                 return Route::Block;
             }
             return match page.kind {
-                // A site's other pages, as long as they're in its folder.
-                Kind::Html if within(&path, &page.folder) => Route::Allow,
+                // A site's other pages, as long as they're in its folder. What the user allowed was
+                // this file, so from one that's allowed they open on their own.
+                Kind::Html if !within(&path, &page.folder) => Route::Block,
+                Kind::Html if self.ground == Ground::Closed => Route::Allow,
+                Kind::Html if path.is_file() && is_text(&path) => Route::Open(path.to_string_lossy().into_owned()),
                 // A Markdown link to another document opens it in Slate.
                 Kind::Markdown if path.is_file() && is_text(&path) => Route::Open(path.to_string_lossy().into_owned()),
                 _ => Route::Block,
@@ -827,27 +924,33 @@ impl Host {
         }
     }
 
-    /// What a request for something on the page's site gets: its type, its content, and whether
-    /// the browser may keep it.
-    fn answer(&mut self, address: &str) -> Option<(&'static str, Vec<u8>, bool)> {
-        let rest = address.strip_prefix(SITE)?;
+    /// What a request for something on the page's site gets.
+    fn answer(&mut self, address: &str, context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> Option<Answer> {
+        let rest = address.strip_prefix(self.site.as_str())?;
         if rest.split(['?', '#']).next() == Some(FONT) {
-            return Some(("font/ttf", gfx::GEIST.to_vec(), true));
+            return Some(Answer { kind: "font/ttf", content: gfx::GEIST.to_vec(), keep: true, policy: None });
         }
         let path = path_of(rest)?;
         let page = self.page.as_ref()?;
         if same_file(&path, &page.path) {
             self.served = page.version;
             let kind = if page.kind == Kind::Markdown { "text/html; charset=utf-8" } else { type_of(&path).unwrap_or("text/html; charset=utf-8") };
-            return Some((kind, page.document.clone(), false));
+            let policy = match self.ground {
+                // A Markdown page is only ever something to read: nothing in it gets to run.
+                Ground::Markdown => Some(page::MARKDOWN_POLICY),
+                Ground::Closed => Some(page::PAGE_POLICY),
+                Ground::Open { .. } => None,
+            };
+            return Some(Answer { kind, content: page.document.clone(), keep: false, policy });
         }
         if !stays_near(&path, &page.path) {
             return None;
         }
         let kind = type_of(&path)?;
         let allowed = match page.kind {
-            // A page with scripts sees its own folder and nothing else on the disk.
-            Kind::Html => within(&path, &page.folder),
+            // A web page sees its own folder and nothing else on the disk. Its scripts can't ask
+            // for a file to read, the same as in a browser that opened it from the disk.
+            Kind::Html => within(&path, &page.folder) && (self.ground == Ground::Closed || is_part(context)),
             // Markdown reaches for pictures wherever they are, and can do nothing with them
             // but show them.
             Kind::Markdown => kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/"),
@@ -855,19 +958,49 @@ impl Host {
         if !allowed {
             return None;
         }
-        Some((kind, std::fs::read(&path).ok()?, false))
+        let policy = match self.ground {
+            Ground::Markdown => None,
+            Ground::Closed => Some(page::PAGE_POLICY),
+            Ground::Open { .. } if kind == "application/pdf" => None,
+            Ground::Open { .. } => Some(BESIDE_POLICY),
+        };
+        Some(Answer { kind, content: std::fs::read(&path).ok()?, keep: false, policy })
     }
+}
+
+struct Answer {
+    /// Its type, as the web names them.
+    kind: &'static str,
+    content: Vec<u8>,
+    /// The browser may keep it.
+    keep: bool,
+    /// The content security policy to send with it.
+    policy: Option<&'static str>,
+}
+
+/// Whether a request is for part of a page, rather than for a script to read.
+fn is_part(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> bool {
+    [
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK,
+    ]
+    .contains(&context)
 }
 
 /// A file's address on the page's site: its whole path, so a link to `../other/thing.png` still
 /// names a real file.
-fn address_of(path: &Path) -> String {
+fn address_of(site: &str, path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     let (prefix, rest) = match text.strip_prefix("//") {
         Some(share) => ("u/", share.to_string()),
         None => ("f/", text),
     };
-    let mut address = format!("{SITE}{prefix}");
+    let mut address = format!("{site}{prefix}");
     for byte in rest.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
             address.push(byte as char);
@@ -1025,7 +1158,7 @@ mod tests {
     #[test]
     fn a_path_survives_the_trip_to_an_address_and_back() {
         for path in [r"C:\Users\me\My notes\read me.md", r"D:\a#b\100% done?.html", r"\\server\share\docs\page.htm", "C:\\caf\u{e9}\\na\u{ef}ve.md"] {
-            let address = address_of(Path::new(path));
+            let address = address_of(SITE, Path::new(path));
             assert!(address.starts_with(SITE), "{address}");
             assert_eq!(path_of(&address[SITE.len()..]), Some(PathBuf::from(path)), "{address}");
         }
@@ -1107,6 +1240,69 @@ mod tests {
         assert!(inside(Path::new(r"C:\Site\css\main.css"), folder));
         assert!(!inside(Path::new(r"C:\site-secrets\key.txt"), folder));
         assert!(!inside(Path::new(r"C:\other\main.css"), folder));
+    }
+
+    /// A page of `name` in a folder of its own, with a file of each kind beside it.
+    fn a_host(name: &str, ground: Ground) -> (PathBuf, Host) {
+        let folder = std::env::temp_dir().join(format!("slate-preview-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in ["notes.txt", "data.json", "other.html", "code.js", "look.css", "a.png"] {
+            std::fs::write(folder.join(file), file).unwrap();
+        }
+        let path = folder.join(name);
+        let look = Look { dark: false, ..Default::default() };
+        let kind = if ground == Ground::Markdown { Kind::Markdown } else { Kind::Html };
+        let page = Page { tab: 1, kind, look, background: Rgb(0, 0, 0), path, folder: folder.clone(), document: b"page".to_vec(), body: None, version: 1 };
+        let host = Host {
+            main: HWND::default(),
+            stage: Stage::Ready,
+            ground,
+            site: SITE.to_string(),
+            start: 0,
+            environment: None,
+            controller: None,
+            webview: None,
+            rect: RECT::default(),
+            shown: true,
+            wants_focus: false,
+            page: Some(page),
+            served: 0,
+            loaded: true,
+            wanted: None,
+            events: Vec::new(),
+        };
+        (folder, host)
+    }
+
+    #[test]
+    fn a_web_page_gets_only_what_it_is_allowed() {
+        const DOCUMENT: COREWEBVIEW2_WEB_RESOURCE_CONTEXT = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+        const FETCH: COREWEBVIEW2_WEB_RESOURCE_CONTEXT = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH;
+        let (folder, mut host) = a_host("closed.html", Ground::Closed);
+        let at = |name: &str| address_of(SITE, &folder.join(name));
+        for name in ["closed.html", "other.html", "look.css", "a.png"] {
+            assert_eq!(host.answer(&at(name), DOCUMENT).unwrap().policy, Some(page::PAGE_POLICY), "{name}");
+        }
+        assert!(host.answer(&address_of(SITE, &folder.with_file_name("elsewhere.html")), DOCUMENT).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
+
+        let name = "open.html";
+        let (folder, mut host) = a_host(name, Ground::Open { tab: 1, path: PathBuf::new() });
+        let at = |name: &str| address_of(SITE, &folder.join(name));
+        assert_eq!(host.answer(&at(name), DOCUMENT).unwrap().policy, None);
+        assert!(host.answer(&at("code.js"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT).is_some());
+        // In a frame, a page beside it is there to see and not to read.
+        assert_eq!(host.answer(&at("other.html"), DOCUMENT).unwrap().policy, Some(BESIDE_POLICY));
+        for name in ["notes.txt", "data.json", "other.html", "a.png"] {
+            assert!(host.answer(&at(name), FETCH).is_none(), "{name}");
+            assert!(host.answer(&at(name), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST).is_none(), "{name}");
+        }
+        // What was allowed is this file, so a link to another opens it on its own.
+        assert!(matches!(host.route(&at("open.html")), Route::Allow));
+        assert!(matches!(host.route(&at("other.html")), Route::Open(_)));
+        host.ground = Ground::Closed;
+        assert!(matches!(host.route(&at("other.html")), Route::Allow));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
