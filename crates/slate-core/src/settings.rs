@@ -163,8 +163,9 @@ pub struct Session {
 pub enum SessionTab {
     Note { id: i64, #[serde(default)] caret: u32 },
     /// A file. `backup` names changes not yet saved to it, kept in the backups folder.
-    /// `stamp` is the file as Slate last read or wrote it, to tell if it changed since.
-    File { path: String, #[serde(default)] caret: u32, #[serde(default)] backup: Option<String>, #[serde(default)] stamp: Option<FileStamp> },
+    /// `stamp` is the file as Slate last read or wrote it, to tell if it changed since. `unread`
+    /// says some of it couldn't be read when `backup` was made.
+    File { path: String, #[serde(default)] caret: u32, #[serde(default)] backup: Option<String>, #[serde(default)] stamp: Option<FileStamp>, #[serde(default)] unread: bool },
     /// A file never saved anywhere, kept in the backups folder.
     Draft { backup: String, #[serde(default)] caret: u32, #[serde(default)] title: String },
 }
@@ -198,7 +199,7 @@ mod tests {
     #[test]
     fn sessions_round_trip() {
         let mut settings = Settings::default();
-        settings.session = Session { tabs: vec![SessionTab::Note { id: 4, caret: 10 }, SessionTab::File { path: r"C:\a.txt".into(), caret: 0, backup: None, stamp: Some(FileStamp { seconds: 1, nanos: 2, length: 3 }) }, SessionTab::Draft { backup: "1.txt".into(), caret: 3, title: String::new() }], active: 1 };
+        settings.session = Session { tabs: vec![SessionTab::Note { id: 4, caret: 10 }, SessionTab::File { path: r"C:\a.txt".into(), caret: 0, backup: None, stamp: Some(FileStamp { seconds: 1, nanos: 2, length: 3 }), unread: true }, SessionTab::Draft { backup: "1.txt".into(), caret: 3, title: String::new() }], active: 1 };
         assert_eq!(Settings::from_json(&settings.to_json()), settings);
     }
 

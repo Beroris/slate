@@ -23,6 +23,7 @@ mod util;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -66,6 +67,10 @@ fn pass_to_running(files: &[String], quit: bool) -> bool {
 }
 
 fn main() {
+    // The same for every DLL loaded by name from here on: see build.rs.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     // After a portable update, wait for the old version to close before anything else.
     update::finish_update(&mut arguments);

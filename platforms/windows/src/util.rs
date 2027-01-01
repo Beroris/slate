@@ -1,9 +1,12 @@
 //! Small helpers shared by the windows.
 
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::PCWSTR;
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -128,6 +131,18 @@ pub fn read_backup(path: &Path) -> Option<String> {
         return None;
     }
     Some(text)
+}
+
+/// Loads one of Windows' own DLLs, from Windows' folder and nowhere else.
+pub fn load_system(name: PCWSTR) -> windows::core::Result<HMODULE> {
+    unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+/// The whole path of File Explorer.
+pub fn explorer() -> String {
+    let mut folder = [0u16; 260];
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut folder)) } as usize;
+    format!(r"{}\explorer.exe", String::from_utf16_lossy(&folder[..length.min(folder.len())]))
 }
 
 /// Waits until a file's content is on the disk. Some network and virtual drives have no way to

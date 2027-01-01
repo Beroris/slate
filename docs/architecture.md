@@ -42,7 +42,7 @@ they are. The Windows layer is the only part that knows about RichEdit or GDI.
 | `rich_text` | The formatted note model: lines with a block kind and styled spans, to and from Markdown, plus what typing a mark or Enter should do. |
 | `vim_text` | Vim's modes, motions, operators, registers, counts, `.` and macros, on a plain buffer. |
 | `syntax` | A small hand-written scanner per language family (C-like, Python, shell, SQL, JSON, YAML, INI and TOML, XML and HTML, CSS, CSV, logs). It has no regex or grammar files, and lines over 4,000 characters stay plain. |
-| `text_file` | Reads bytes as text and writes it back: BOM sniffing, UTF-16 without a BOM, valid UTF-8, then Windows-1252. It remembers the encoding and line endings, flags mixed endings, binary-looking content and lossy reads, and refuses to write a character the encoding can't hold. |
+| `text_file` | Reads bytes as text and writes it back: BOM sniffing, UTF-16 without a BOM, valid UTF-8, then Windows-1252. It remembers the encoding and line endings, flags mixed endings, binary-looking content and lossy reads, and refuses to write a character the encoding can't hold. It also picks the characters that stand in for the few RichEdit can't hold, such as NULs. |
 | `preview` | Turns a Markdown file into the page its preview shows, each block marked with the line of text it came from, and holds the policy that keeps that page from running anything. |
 | `settings` | One JSON file. Anything missing falls back to its default. A damaged file is copied to `settings.damaged.json`, and every backup opens as a draft, since nothing says whose they are any more. It also holds the session (open tabs, with hot-exit backups). |
 
@@ -63,7 +63,7 @@ nothing when the body hasn't changed.
 
 | File | What it does |
 | --- | --- |
-| `main.rs` | Single instance: a named mutex, with `WM_COPYDATA` passing files to the running copy. `--quit` asks the running copy to save and close (for the installer). It also runs the message loop. |
+| `main.rs` | Single instance: a named mutex, with `WM_COPYDATA` passing files to the running copy. `--quit` asks the running copy to save and close (for the installer). It also runs the message loop. DLLs are only loaded from Windows' own folder (`build.rs` sets the same for the ones it's linked to), so one left beside a portable copy is never run. |
 | `app/page.rs` | The settings page, painted in place of the window's contents while it's open: a rail of four pages (General, Editor, Windows, About) like the suite's other apps, and plain rows split by hairlines. |
 | `app.rs` | The main window. It paints the sidebar, tab strip, find bar and empty state into one buffer. Its child windows are only the text fields and the documents. It handles menus, shortcuts, the session, hot exit and changes on disk. |
 | `doc.rs` | One tab: a child window holding a RichEdit, a line-number gutter and a status bar. It's either a note or a file. |
@@ -147,7 +147,19 @@ or beside it, in the WebView2 that Windows 11 ships with. It's made when a previ
 with the last one, so Slate without a preview is as light as before. The page comes from a made-up
 address that Slate answers itself, and is brought up to date once typing pauses. A Markdown page
 can't run anything: a content security policy allows only its text, styles, pictures and Slate's
-own font. An HTML file is shown as a browser would show it, scripts included. The text and its
+own font. It can show pictures from the web, and files from this PC or the shared folder it was
+opened from, but never makes Windows contact another computer for one.
+
+A web page (HTML or SVG) starts with no scripts, no internet, no frames and no forms: a policy sent
+with everything it loads says so, and its browser is told that no address leads anywhere. It gets
+styles, pictures and fonts from its own folder. If it looks like it wants more, a strip above it
+offers "Allow for this file", which is also in the View menu and lasts until the tab closes. An
+allowed page still can't fetch files to read, and pages it frames from its folder are kept apart
+from it. Its pictures, styles and scripts from there do load, so a script that knows a picture's
+name could read that. It stops when it's off the screen, and a link to another page opens that one
+in a tab of its own, which isn't allowed anything yet. Markdown, web pages and allowed web pages
+each get a browser of their own, a web page's is a private one that keeps nothing, and no preview
+can download a file or ask for the camera. The text and its
 preview scroll together (a setting): Markdown by the line each block came from, HTML by how far
 through the page it is. The browser runs without its graphics process and with its network
 service folded in, which about halves its memory, to roughly 80 MB while a preview is open.

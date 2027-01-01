@@ -4,7 +4,7 @@ use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 use std::collections::HashMap;
 
 /// The colours a preview page takes from the theme, as CSS values such as `#171717`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Look {
     pub dark: bool,
     pub background: String,
@@ -26,6 +26,35 @@ pub struct Look {
 /// What a Markdown page may load: pictures, sound and film from anywhere, its own styles, and
 /// the page's font. No scripts at all, whatever the document has in it.
 pub const MARKDOWN_POLICY: &str = "default-src 'none'; img-src * data: blob:; media-src * data: blob:; style-src 'unsafe-inline'; font-src 'self' data:; base-uri 'none'; form-action 'none'";
+
+/// What a web page may load until its file is allowed more: its styles, pictures, sound, film and
+/// fonts, from the files beside it. No scripts, no internet, no pages inside it and no forms.
+pub const PAGE_POLICY: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; base-uri 'self'; form-action 'none'";
+
+/// Whether a web page looks like it wants what [`PAGE_POLICY`] keeps from it. It's only for
+/// deciding whether to offer it, so a guess will do.
+pub fn wants_more(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    if ["<script", "<iframe", "<frame", "javascript:"].iter().any(|sign| text.contains(sign)) {
+        return true;
+    }
+    // What the page runs when something happens: ` onclick="`.
+    let handler = text.match_indices(" on").any(|(at, _)| {
+        let rest = text[at + 3..].trim_start_matches(|c: char| c.is_ascii_lowercase());
+        rest.len() + 3 < text.len() - at && rest.trim_start().strip_prefix('=').is_some_and(|value| value.trim_start().starts_with(['"', '\'']))
+    });
+    // Something from the internet that loads by itself. A link that waits for a click doesn't.
+    handler
+        || text.match_indices("//").any(|(at, _)| {
+            let before = text[..at].trim_end_matches("https:").trim_end_matches("http:").trim_end().trim_end_matches(['"', '\'']).trim_end();
+            if before.ends_with("url(") || before.ends_with("@import") {
+                return true;
+            }
+            let Some(before) = before.strip_suffix('=').map(str::trim_end) else { return false };
+            let tag = before.rfind('<').map_or("", |open| &before[open + 1..]);
+            ["src", "srcset", "poster"].iter().any(|name| before.ends_with(name)) || (before.ends_with("href") && ["link", "image", "use"].iter().any(|name| tag.starts_with(name)))
+        })
+}
 
 /// Markdown as the HTML that goes inside the page: tables, task lists, strikethrough and
 /// footnotes included, with headings given ids so links within the page work.
@@ -190,6 +219,34 @@ pub fn js_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_that_wants_more_is_noticed() {
+        for page in [
+            "<p>a</p><SCRIPT>go()</SCRIPT>",
+            "<script src=a.js></script>",
+            "<button onclick=\"go()\">Go</button>",
+            "<img src=x onerror = 'go()'>",
+            "<img src=\"https://a.b/c.png\">",
+            "<img src=//a.b/c.png>",
+            "<link rel=stylesheet href='https://a.b/c.css'>",
+            "<style>@import \"https://a.b/c.css\";</style>",
+            "<style>p { background: url( 'http://a.b/c.png' ) }</style>",
+            "<iframe src=a.html></iframe>",
+        ] {
+            assert!(wants_more(page), "{page}");
+        }
+        for page in [
+            "",
+            "<p>Plain, based on = \"nothing\"</p>",
+            "<a href=\"https://a.b\">A link</a> to https://a.b",
+            "<img src=\"a.png\"><link rel=stylesheet href=\"a.css\">",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><path d=\"M0 0\"/></svg>",
+            "\u{e9} on",
+        ] {
+            assert!(!wants_more(page), "{page}");
+        }
+    }
 
     #[test]
     fn headings_get_ids_and_repeats_are_numbered() {

@@ -19,13 +19,13 @@ use slate_core::markdown::{self as md, Look, Tone};
 use slate_core::rich_text::{self as rt, Block, Flag, RichLine, Style as RStyle};
 use slate_core::settings::{FileStamp, Settings};
 use slate_core::syntax::{self, Language};
-use slate_core::text_file::{self, Decoded, Encoding, LineEnding};
+use slate_core::text_file::{self, Decoded, Encoding, LineEnding, StandIns};
 use slate_core::vim_text::{Buffer, Env, Key, Mode, Place, Request, Vim};
 use std::collections::HashMap;
 use std::time::{Instant, SystemTime};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Controls::{
     EM_CHARFROMPOS, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_GETRECT, EM_LINEINDEX, EM_LINESCROLL, EM_POSFROMCHAR, EM_REPLACESEL, EM_SCROLLCARET, EM_SETRECT,
@@ -136,6 +136,8 @@ struct Doc {
     kind: Kind,
     facts: FileFacts,
     edit: HWND,
+    /// What's shown in place of characters the control can't hold.
+    stand_ins: StandIns,
     font: HFONT,
     status_font: HFONT,
     gutter_font: HFONT,
@@ -223,7 +225,8 @@ impl Doc {
 
     /// The note as Markdown, or the file's text.
     fn body(&self) -> String {
-        if self.formatted { rt::to_markdown(&read_lines(self)) } else { read_text(self.edit) }
+        let text = if self.formatted { rt::to_markdown(&read_lines(self)) } else { read_text(self.edit) };
+        self.stand_ins.take_out(text)
     }
 
     /// Hands a note to the saver. Files are saved only when asked.
@@ -2898,7 +2901,6 @@ fn status_click(hwnd: HWND, x: i32, y: i32) {
             if let Some(encoding) = Encoding::ALL.get(chosen - 200) {
                 if state.facts.encoding != *encoding {
                     state.facts.encoding = *encoding;
-                    state.facts.lossy = false;
                     mark_changed(hwnd);
                 }
             }
@@ -3279,6 +3281,8 @@ fn load_file(hwnd: HWND, decoded: Decoded, stamp: Option<Stamp>) {
     state.plain = decoded.text.len() > COLOUR_LIMIT;
     put_text(hwnd, &decoded.text);
     if let Some(state) = doc_state(hwnd) {
+        // The control may not keep everything it's given. Saving asks first if it didn't.
+        state.facts.lossy |= !state.formatted && state.body() != decoded.text;
         // A backup of the text that was here before isn't one of this.
         state.edits += 1;
         state.dirty = false;
@@ -3294,6 +3298,8 @@ fn put_text(hwnd: HWND, text: &str) {
         SendMessageW(state.edit, EM_SETEVENTMASK, None, Some(LPARAM(0)));
     }
     let caret = get_sel(state.edit).0;
+    state.stand_ins = StandIns::for_text(text);
+    let text = &state.stand_ins.put_in(text.to_string());
     if state.formatted {
         let lines = rt::from_markdown(text);
         let shown = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
@@ -3333,7 +3339,7 @@ fn put_text(hwnd: HWND, text: &str) {
 pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> Option<HWND> {
     unsafe {
         // Windows loads the rich text control only for people who open something.
-        if GetModuleHandleW(w!("msftedit.dll")).is_err() && LoadLibraryW(w!("msftedit.dll")).is_err() {
+        if GetModuleHandleW(w!("msftedit.dll")).is_err() && crate::util::load_system(w!("msftedit.dll")).is_err() {
             return None;
         }
         register_class();
@@ -3369,6 +3375,7 @@ pub fn create(parent: HWND, context: &Context, kind: Kind, content: Content) -> 
             kind,
             facts,
             edit,
+            stand_ins: StandIns::default(),
             font: HFONT::default(),
             status_font: gfx::create_font(gfx::ui_face(), scale(12, dpi), 400),
             gutter_font: HFONT::default(),
@@ -3481,25 +3488,36 @@ pub enum SaveError {
     NeedsPath,
     /// The encoding can't hold a character; offer UTF-8.
     Unencodable { character: char, line: usize },
+    /// Some of the file couldn't be read, and saving over it would lose that for good.
+    Unread,
     Io(String),
 }
 
 /// Writes a file to its path, or to `path` if one's given ("Save as"), keeping its encoding and
 /// line endings. A file is written beside itself and swapped in, so a failed write leaves the
-/// old file as it was.
-pub fn save_file(hwnd: HWND, path: Option<&str>) -> Result<(), SaveError> {
+/// old file as it was. A file that couldn't all be read is only saved over if that's been
+/// `agreed`.
+pub fn save_file(hwnd: HWND, path: Option<&str>, agreed: bool) -> Result<(), SaveError> {
     let Some(state) = doc_state(hwnd) else { return Err(SaveError::Io("The document is gone.".into())) };
     let target = match (path, &state.kind) {
         (Some(path), _) => path.to_string(),
         (None, Kind::File { path: Some(path) }) => path.clone(),
         _ => return Err(SaveError::NeedsPath),
     };
-    let text = read_text(state.edit);
+    let own = matches!(&state.kind, Kind::File { path: Some(own) } if own.eq_ignore_ascii_case(&target));
+    // "Save as" can reach the same file by another way, such as a link to it.
+    let same = || match &state.kind {
+        Kind::File { path: Some(path) } => std::fs::canonicalize(path).is_ok_and(|path| std::fs::canonicalize(&target).is_ok_and(|target| path == target)),
+        _ => false,
+    };
+    if state.facts.lossy && !agreed && (own || same()) {
+        return Err(SaveError::Unread);
+    }
+    let text = state.body();
     let bytes = text_file::encode(&text, state.facts.encoding, state.facts.line_ending).map_err(|e| SaveError::Unencodable { character: e.character, line: e.line })?;
     let before = file_stamp(&target);
     if let Err(error) = crate::files::write_replacing(&target, &bytes) {
         // Putting the old text back changes the file's time, which isn't another program's doing.
-        let own = matches!(&state.kind, Kind::File { path: Some(own) } if own.eq_ignore_ascii_case(&target));
         if error.touched && own && before.is_some() && before == state.facts.stamp {
             state.facts.stamp = file_stamp(&target);
         }
@@ -3558,11 +3576,7 @@ pub fn reload(hwnd: HWND) -> bool {
     let stamp = file_stamp(&path);
     let Ok(bytes) = std::fs::read(&path) else { return false };
     let Some(state) = doc_state(hwnd) else { return false };
-    let decoded = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        text_file::decode(&bytes)
-    } else {
-        text_file::decode_as(&bytes, state.facts.encoding)
-    };
+    let decoded = text_file::decode_again(&bytes, state.facts.encoding);
     let first_line = unsafe { SendMessageW(state.edit, EM_GETFIRSTVISIBLELINE, None, None).0 };
     load_file(hwnd, decoded, stamp);
     if let Some(state) = doc_state(hwnd) {
@@ -3597,6 +3611,19 @@ pub fn set_stamp(hwnd: HWND, stamp: FileStamp) {
         let time = since.and_then(|since| SystemTime::UNIX_EPOCH.checked_add(since)).filter(|_| stamp != FileStamp::default());
         state.facts.stamp = time.map(|time| (time, stamp.length));
     }
+}
+
+/// Whether some of the file couldn't be read, so saving over it would lose that.
+pub fn is_unread(hwnd: HWND) -> bool {
+    doc_state(hwnd).is_some_and(|state| state.facts.lossy)
+}
+
+/// Remembers that, for unsaved text from a file that was read another way last time.
+pub fn set_unread(hwnd: HWND) {
+    if let Some(state) = doc_state(hwnd) {
+        state.facts.lossy = true;
+    }
+    refresh_status(hwnd);
 }
 
 /// Text restored from a backup, which still needs saving.

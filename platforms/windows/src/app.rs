@@ -22,7 +22,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETCUEBANNER, EM_SETSEL};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -93,6 +93,8 @@ enum Button {
     Update,
     /// Shown beside the menu for a file that can be previewed.
     Preview,
+    /// Above the preview of a web page that isn't allowed all it wants.
+    Allow,
     MatchCase,
     WholeWord,
     Previous,
@@ -196,6 +198,11 @@ struct App {
     preview_shown: Option<Shown>,
     /// The edit count at the last look, and how many looks have found the text still changing.
     preview_seen: (u64, u8),
+    /// The web pages allowed scripts and the internet, by tab and path. It's forgotten with the tab.
+    allowed: HashMap<isize, String>,
+    /// Whether the page last looked at wants more than it's allowed: its tab and edit count, and
+    /// the answer.
+    preview_wants: (isize, u64, bool),
     /// The settings page, while it's open in place of everything else.
     page: Option<page::Page>,
 }
@@ -345,7 +352,7 @@ fn invalidate(hwnd: HWND) {
 /// Windows' own menus follow the dark theme only when asked, through uxtheme's unnamed exports.
 fn set_menu_theme(dark: bool) {
     unsafe {
-        let Ok(module) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(module) = util::load_system(w!("uxtheme.dll")) else { return };
         if let Some(set_mode) = GetProcAddress(module, PCSTR(135 as *const u8)) {
             let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
             set_mode(if dark { 2 } else { 3 });
@@ -592,6 +599,9 @@ fn paint(state: &mut App) {
             if let (Some(text), Some(page)) = doc_split(state) {
                 // The line between the text and its preview.
                 gfx::fill(dc, &RECT { left: text.right, right: page.left, ..text }, theme.divider);
+            }
+            if let Some(notice) = notice_rect(state) {
+                paint_notice(state, dc, notice);
             }
         }
     }
@@ -971,6 +981,32 @@ unsafe fn paint_bar(state: &mut App, dc: HDC, bar: RECT) {
     }
 }
 
+/// The strip above a web page that wants its scripts or the internet: what's off, and the button
+/// that turns it on.
+unsafe fn paint_notice(state: &mut App, dc: HDC, strip: RECT) {
+    let theme = state.theme;
+    let dpi = state.dpi;
+    let px = |v: i32| scale(v, dpi);
+    gfx::fill(dc, &strip, theme.background);
+    gfx::fill(dc, &RECT { top: strip.bottom - px(1).max(1), ..strip }, theme.divider);
+    unsafe {
+        let previous = SelectObject(dc, state.fonts.strong.into());
+        // Side by side there may not be the room for all of it.
+        let roomy = strip.right - strip.left >= px(400);
+        let label = if roomy { "Allow for this file" } else { "Allow" };
+        let width = gfx::text_width(dc, label) + px(24);
+        let button = RECT { left: strip.right - px(8) - width, top: strip.top + px(8), right: strip.right - px(8), bottom: strip.bottom - px(8) };
+        let hot = hovering(state.hwnd, &button);
+        let fill = if hot { theme.selection.mix(theme.text, 0.08) } else { theme.selection };
+        gfx::round_rect(dc, &button, px(RADIUS), fill);
+        gfx::text(dc, label, &button, theme.text, DT_CENTER);
+        SelectObject(dc, state.fonts.ui.into());
+        gfx::text(dc, "Scripts and internet are off", &RECT { left: strip.left + px(14), right: button.left - px(10), ..strip }, theme.secondary, DT_LEFT | DT_END_ELLIPSIS);
+        SelectObject(dc, previous);
+        state.buttons.push((button, Button::Allow));
+    }
+}
+
 unsafe fn paint_empty(state: &App, dc: HDC, area: RECT) {
     let theme = state.theme;
     let dpi = state.dpi;
@@ -999,6 +1035,7 @@ unsafe fn paint_empty(state: &App, dc: HDC, area: RECT) {
 // --- Layout ---------------------------------------------------------------------------------
 
 fn layout(state: &mut App) {
+    look_at_wants(state);
     let client = state.client();
     let sidebar = state.sidebar_width();
     let dpi = state.dpi;
@@ -1120,8 +1157,59 @@ fn previewable(tab: HWND) -> Option<(String, preview::Kind)> {
     Some((path, kind))
 }
 
-/// Where the current tab's text and its preview go: one, the other, or the two side by side.
+/// Whether the user lets this tab's web page run its scripts and use the internet.
+fn is_allowed(state: &App, tab: HWND) -> bool {
+    let allowed = state.allowed.get(&(tab.0 as isize));
+    allowed.is_some() && allowed == doc::file_path(tab).as_ref()
+}
+
+/// The current tab, if it's showing the preview of a web page.
+fn web_page(state: &App) -> Option<HWND> {
+    state.current().filter(|&tab| state.previews.contains(&(tab.0 as isize)) && previewable(tab).is_some_and(|(_, kind)| kind == preview::Kind::Html))
+}
+
+/// Works out whether the page that's showing wants more than it's allowed.
+fn look_at_wants(state: &mut App) {
+    let Some(tab) = web_page(state).filter(|&tab| !is_allowed(state, tab)) else { return };
+    let (key, edits) = (tab.0 as isize, doc::edits(tab));
+    if (state.preview_wants.0, state.preview_wants.1) != (key, edits) {
+        state.preview_wants = (key, edits, slate_core::preview::wants_more(&doc::content(tab)));
+    }
+}
+
+/// Lets the current tab's web page run its scripts and use the internet, or stops it again.
+fn toggle_allowed(state: &mut App) {
+    let Some(tab) = web_page(state) else { return };
+    if is_allowed(state, tab) {
+        state.allowed.remove(&(tab.0 as isize));
+    } else if let Some(path) = doc::file_path(tab) {
+        state.allowed.insert(tab.0 as isize, path);
+    }
+    state.preview_shown = None;
+    layout(state);
+    focus_tab(state, tab);
+}
+
+/// Where the strip above a web page goes, while it wants more than it's allowed.
+fn notice_rect(state: &App) -> Option<RECT> {
+    let tab = web_page(state).filter(|&tab| !is_allowed(state, tab))?;
+    let (key, _, wants) = state.preview_wants;
+    if key != tab.0 as isize || !wants {
+        return None;
+    }
+    let page = doc_halves(state).1?;
+    Some(RECT { bottom: (page.top + state.px(BAR)).min(page.bottom), ..page })
+}
+
+/// Where the current tab's text and its preview's page go.
 fn doc_split(state: &App) -> (Option<RECT>, Option<RECT>) {
+    let (text, page) = doc_halves(state);
+    let top = notice_rect(state).map(|strip| strip.bottom);
+    (text, page.map(|page| RECT { top: top.unwrap_or(page.top), ..page }))
+}
+
+/// The room for the current tab's text and for its preview: one, the other, or the two side by side.
+fn doc_halves(state: &App) -> (Option<RECT>, Option<RECT>) {
     let area = state.doc_rect();
     let Some(tab) = state.current() else { return (None, None) };
     if !state.previews.contains(&(tab.0 as isize)) || previewable(tab).is_none() {
@@ -1158,7 +1246,7 @@ fn look_of(theme: &Theme) -> slate_core::preview::Look {
 fn render_preview(state: &mut App, tab: HWND, rect: RECT) {
     let Some((path, kind)) = previewable(tab) else { return };
     let edits = doc::edits(tab);
-    let source = preview::Source { tab: tab.0 as isize, path: path.clone(), kind, text: doc::content(tab), look: look_of(&state.theme), background: state.theme.background };
+    let source = preview::Source { tab: tab.0 as isize, path: path.clone(), kind, text: doc::content(tab), allowed: is_allowed(state, tab), look: look_of(&state.theme), background: state.theme.background };
     let fresh = preview::show(state.hwnd, rect, source);
     // A page that's just been loaded starts where the text is, not at the top.
     if fresh && state.settings.preview_scrolls_together {
@@ -1197,7 +1285,7 @@ fn preview_menu(state: &mut App, x: i32, y: i32, selection: &str, link: &str) {
     }
     menu.item(3, "Select all\tCtrl+A", false).separator().item(4, "Preview\tCtrl+Shift+V", true);
     if previewable(tab).is_some_and(|(_, kind)| kind == preview::Kind::Html) {
-        menu.separator().item(5, "Inspect", false);
+        menu.item(6, "Allow scripts and internet", is_allowed(state, tab)).separator().item(5, "Inspect", false);
     }
     match menu.show(state.hwnd, x, y, Corner::TopLeft) {
         1 => {
@@ -1209,12 +1297,16 @@ fn preview_menu(state: &mut App, x: i32, y: i32, selection: &str, link: &str) {
         3 => preview::select_all(),
         4 => toggle_preview(state),
         5 => preview::inspect(),
+        6 => toggle_allowed(state),
         _ => {}
     }
 }
 
 /// Puts the preview where the current tab wants it, or takes it off the screen.
 fn place_preview(state: &mut App, rect: Option<RECT>) {
+    // An allowed page stops while the window is minimised, and starts again when it's back.
+    let stopped = unsafe { IsIconic(state.hwnd).as_bool() } && state.current().is_some_and(|tab| is_allowed(state, tab));
+    let rect = rect.filter(|_| !stopped);
     match (rect, state.current()) {
         (Some(rect), Some(tab)) => {
             let showing = state.preview_shown.as_ref().is_some_and(|shown| shown.tab == tab.0 as isize && doc::file_path(tab).as_ref() == Some(&shown.path));
@@ -1250,6 +1342,11 @@ fn preview_tick(state: &mut App) {
     if edits != seen && waited < 3 {
         state.preview_seen = (edits, waited + 1);
         return;
+    }
+    let noticed = notice_rect(state).is_some();
+    look_at_wants(state);
+    if notice_rect(state).is_some() != noticed {
+        layout(state);
     }
     if let (_, Some(rect)) = doc_split(state) {
         render_preview(state, tab, rect);
@@ -1469,11 +1566,16 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
     } else {
         None
     };
+    let mut agreed = false;
     loop {
-        match doc::save_file(tab, path.as_deref()) {
+        match doc::save_file(tab, path.as_deref(), agreed) {
             Ok(()) => {
                 if let Some(saved) = doc::file_path(tab) {
                     state.settings.remember_file(&saved);
+                }
+                // Under another name it's another page.
+                if !is_allowed(state, tab) {
+                    state.allowed.remove(&(tab.0 as isize));
                 }
                 forget_backup(state, tab);
                 invalidate(state.hwnd);
@@ -1496,6 +1598,19 @@ fn save_tab(state: &mut App, index: usize, save_as: bool) -> bool {
                     }
                 }
                 doc::set_encoding(tab, Encoding::Utf8);
+            }
+            Err(SaveError::Unread) => {
+                let question = "Save over text Slate couldn't read?\n\nSome of this file's characters weren't read properly, and saving would lose them for good. To get them back, cancel, click the encoding at the bottom right and reopen the file with another one.";
+                if !crate::dialog::confirm(state.hwnd, question, "Save anyway", "Cancel", true) {
+                    return false;
+                }
+                // It may have changed while the question was up.
+                if path.is_none() {
+                    if let Some(done) = settle_disk(state, tab) {
+                        return done;
+                    }
+                }
+                agreed = true;
             }
             Err(SaveError::Io(error)) => {
                 tell(state.hwnd, &format!("Couldn't save the file.\n\n{error}"));
@@ -1541,7 +1656,7 @@ fn session_entry(state: &App, tab: HWND) -> Option<SessionTab> {
     }
     let backup = state.backups.get(&(tab.0 as isize)).map(|(_, name)| name.clone());
     match (doc::file_path(tab), backup) {
-        (Some(path), backup) => Some(SessionTab::File { path, caret, backup, stamp: doc::stamp(tab) }),
+        (Some(path), backup) => Some(SessionTab::File { path, caret, backup, stamp: doc::stamp(tab), unread: doc::is_unread(tab) }),
         (None, Some(backup)) => Some(SessionTab::Draft { backup, caret, title: String::new() }),
         (None, None) => None,
     }
@@ -1589,12 +1704,13 @@ fn close_tab(state: &mut App, index: usize, ask: bool) -> bool {
             }
         }
         if let Some(path) = doc::file_path(tab) {
-            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None, stamp: None });
+            state.closed.push(SessionTab::File { path, caret: doc::caret(tab), backup: None, stamp: None, unread: false });
         }
         forget_backup(state, tab);
     }
     let Some(index) = state.tabs.iter().position(|t| *t == tab) else { return true };
     state.tabs.remove(index);
+    state.allowed.remove(&(tab.0 as isize));
     unsafe {
         let _ = DestroyWindow(tab);
     }
@@ -1817,7 +1933,7 @@ fn restore_session(state: &mut App) {
     for entry in &session.tabs {
         let tab = match entry {
             SessionTab::Note { id, caret } => open_note(state, *id).map(|t| (t, *caret)),
-            SessionTab::File { path, caret, backup, stamp } => {
+            SessionTab::File { path, caret, backup, stamp, unread } => {
                 let saved = backup.as_ref().and_then(|name| util::read_backup(&dir.join(name)).map(|text| (name.clone(), text)));
                 let tab = open_path(state, path, true).or_else(|| {
                     // The file's gone, but its unsaved text isn't.
@@ -1830,6 +1946,9 @@ fn restore_session(state: &mut App) {
                     doc::restore_unsaved(tab, &text);
                     if let Some(stamp) = stamp {
                         doc::set_stamp(tab, *stamp);
+                    }
+                    if *unread {
+                        doc::set_unread(tab);
                     }
                     state.backups.insert(tab.0 as isize, (u64::MAX, name));
                 }
@@ -2064,6 +2183,7 @@ fn press(state: &mut App, button: Button) {
         }
         Button::Update => install_update(state),
         Button::Preview => toggle_preview(state),
+        Button::Allow => toggle_allowed(state),
         Button::MatchCase => {
             state.find_options.match_case = !state.find_options.match_case;
             refresh_find(state);
@@ -2123,6 +2243,7 @@ mod cmd {
     pub const SETTINGS: usize = 38;
     pub const SIDEBAR_FILES: usize = 39;
     pub const DARK_FILE_ICONS: usize = 40;
+    pub const PREVIEW_ALLOW: usize = 41;
     pub const RECENT: usize = 1000;
     pub const NOTE_SIZE: usize = 3000;
     pub const CODE_SIZE: usize = 3100;
@@ -2158,8 +2279,11 @@ fn main_menu(state: &mut App, x: i32, y: i32) {
     if let Some(tab) = state.current().filter(|&tab| previewable(tab).is_some()) {
         view.item(cmd::PREVIEW, "Preview\tCtrl+Shift+V", state.previews.contains(&(tab.0 as isize)))
             .item(cmd::PREVIEW_BESIDE, "Preview beside the text", s.preview_beside)
-            .item(cmd::PREVIEW_SCROLL, "Scroll the text and preview together", s.preview_scrolls_together)
-            .separator();
+            .item(cmd::PREVIEW_SCROLL, "Scroll the text and preview together", s.preview_scrolls_together);
+        if web_page(state).is_some() {
+            view.item(cmd::PREVIEW_ALLOW, "Allow this page scripts and internet", is_allowed(state, tab));
+        }
+        view.separator();
     }
     let prose = state.current().is_some_and(is_prose);
     view.item(cmd::SIDEBAR, "Sidebar\tCtrl+\\", state.sidebar_on())
@@ -2283,6 +2407,7 @@ fn command(state: &mut App, id: usize) {
         }
         cmd::FOCUS => toggle_focus(state),
         cmd::PREVIEW => toggle_preview(state),
+        cmd::PREVIEW_ALLOW => toggle_allowed(state),
         cmd::PREVIEW_BESIDE => {
             state.settings.preview_beside = !state.settings.preview_beside;
             state.save_settings();
@@ -2547,8 +2672,9 @@ fn tab_menu(state: &mut App, index: usize, x: i32, y: i32) {
         4 => {
             if let Some(path) = path {
                 let arguments = wide(&format!("/select,\"{path}\""));
+                let explorer = wide(&util::explorer());
                 unsafe {
-                    ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(arguments.as_ptr()), None, SW_SHOWNORMAL);
+                    ShellExecuteW(None, w!("open"), PCWSTR(explorer.as_ptr()), PCWSTR(arguments.as_ptr()), None, SW_SHOWNORMAL);
                 }
             }
         }
@@ -3443,6 +3569,8 @@ pub fn create(files: &[String], minimized: bool) -> Option<HWND> {
             previews: HashSet::new(),
             preview_shown: None,
             preview_seen: (0, 0),
+            allowed: HashMap::new(),
+            preview_wants: (0, 0, false),
             page: None,
             settings,
             settings_written: Default::default(),
