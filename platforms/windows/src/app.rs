@@ -1304,6 +1304,9 @@ fn preview_menu(state: &mut App, x: i32, y: i32, selection: &str, link: &str) {
 
 /// Puts the preview where the current tab wants it, or takes it off the screen.
 fn place_preview(state: &mut App, rect: Option<RECT>) {
+    // An allowed page stops while the window is minimised, and starts again when it's back.
+    let stopped = unsafe { IsIconic(state.hwnd).as_bool() } && state.current().is_some_and(|tab| is_allowed(state, tab));
+    let rect = rect.filter(|_| !stopped);
     match (rect, state.current()) {
         (Some(rect), Some(tab)) => {
             let showing = state.preview_shown.as_ref().is_some_and(|shown| shown.tab == tab.0 as isize && doc::file_path(tab).as_ref() == Some(&shown.path));

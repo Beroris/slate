@@ -12,7 +12,7 @@ use slate_core::syntax::Language;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -950,7 +950,7 @@ impl Host {
         let allowed = match page.kind {
             // A web page sees its own folder and nothing else on the disk. Its scripts can't ask
             // for a file to read, the same as in a browser that opened it from the disk.
-            Kind::Html => within(&path, &page.folder) && (self.ground == Ground::Closed || is_part(context)),
+            Kind::Html => within(&path, &page.folder) && (self.ground == Ground::Closed || is_part(context, kind)),
             // Markdown reaches for pictures wherever they are, and can do nothing with them
             // but show them.
             Kind::Markdown => kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/"),
@@ -978,15 +978,18 @@ struct Answer {
     policy: Option<&'static str>,
 }
 
-/// Whether a request is for part of a page, rather than for a script to read.
-fn is_part(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> bool {
+/// Whether a request for a file of type `kind` is for part of a page, rather than for a script to
+/// read. A script can import JSON as if it were one, which reads it.
+fn is_part(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT, kind: &str) -> bool {
+    if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT {
+        return kind.starts_with("text/javascript");
+    }
     [
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK,
     ]
     .contains(&context)
@@ -1065,6 +1068,10 @@ fn stays_near(path: &Path, document: &Path) -> bool {
         while let Some(part) = parts.next() {
             let folder = so_far.clone();
             so_far.push(part);
+            // To Windows, `C:` with nothing after it is the folder Slate was started in.
+            if !matches!(part, Component::Normal(_)) {
+                continue;
+            }
             if !std::fs::symlink_metadata(&so_far).is_ok_and(|meta| meta.is_symlink()) {
                 continue;
             }
@@ -1291,6 +1298,7 @@ mod tests {
         let at = |name: &str| address_of(SITE, &folder.join(name));
         assert_eq!(host.answer(&at(name), DOCUMENT).unwrap().policy, None);
         assert!(host.answer(&at("code.js"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT).is_some());
+        assert!(host.answer(&at("data.json"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT).is_none());
         // In a frame, a page beside it is there to see and not to read.
         assert_eq!(host.answer(&at("other.html"), DOCUMENT).unwrap().policy, Some(BESIDE_POLICY));
         for name in ["notes.txt", "data.json", "other.html", "a.png"] {
@@ -1303,6 +1311,22 @@ mod tests {
         host.ground = Ground::Closed;
         assert!(matches!(host.route(&at("other.html")), Route::Allow));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// `C:` alone is the folder Slate was started in, which may be a link.
+    #[test]
+    fn being_started_in_a_linked_folder_changes_nothing() {
+        let (folder, _) = a_host("started.html", Ground::Closed);
+        let link = folder.with_file_name(format!("slate-started-in-{}", std::process::id()));
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&folder).output().unwrap();
+        assert!(made.status.success());
+        let before = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&link).unwrap();
+        let near = stays_near(&folder.join("a.png"), &folder.join("started.html"));
+        std::env::set_current_dir(before).unwrap();
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(near);
     }
 
     #[test]
